@@ -1,0 +1,124 @@
+{
+  "schema_version": "decision.v1",
+  "identity": {
+    "agent_id": "checkout-agent",
+    "session_id": "session-checkout-1",
+    "run_id": "run-checkout-missing-logs"
+  },
+  "invocation_id": "checkout-latency-missing-logs",
+  "input": {
+    "objective": "sre_incident_triage",
+    "service": "checkout-api",
+    "signal": "latency"
+  },
+  "constraints": {
+    "deadline_ms": 30000,
+    "max_tokens": 2048,
+    "max_cost_micros": 50000,
+    "max_candidates": 3
+  },
+  "versions": {
+    "capability_catalog_version": "catalog-2026.06",
+    "strategy_version": "sre-readonly-v1",
+    "prompt_version": "none",
+    "model_profile": "rule-only"
+  },
+  "context_snapshot": {
+    "id": "context-checkout-api",
+    "version": "ctx-2026.06",
+    "sha256": "a3cb5b643a97994c3c85b48b90d2690fa6fb3df2d0270195b69639fb3d5fb3ee",
+    "source": "context-store",
+    "attestation_ref": "att-context-checkout",
+    "trust_level": "attested",
+    "issued_at": "2026-06-01T12:00:00Z",
+    "expires_at": "2026-06-01T14:00:00Z"
+  },
+  "capability_snapshot": {
+    "id": "capabilities-catalog-2026.06",
+    "version": "catalog-2026.06",
+    "sha256": "2b1962047b9782ea241d5b26e3e968addca0bff82f04b5a16596f45dbd62350b",
+    "source": "agent-control-plane",
+    "attestation_ref": "att-capabilities-catalog-2026.06",
+    "trust_level": "attested",
+    "issued_at": "2026-06-01T12:00:00Z",
+    "expires_at": "2026-06-01T14:00:00Z"
+  },
+  "capabilities": [
+    {
+      "id": "sre.metrics.read",
+      "version": "1.4.0",
+      "contract_sha256": "2c28d7cf17a8ad2b03c433628d969d0e5236cfd4e68613322dffa1da05915c0d",
+      "input_schema_ref": "schema://sre.metrics.read/input",
+      "output_schema_ref": "schema://sre.metrics.read/output",
+      "effect_class": "read_only",
+      "idempotency": "safe",
+      "tenant_scoped": true
+    },
+    {
+      "id": "sre.logs.read",
+      "version": "1.2.0",
+      "contract_sha256": "946b801824d33c7ecbb51350b42452f69154bf189ba4b9fc258f393823d0f457",
+      "input_schema_ref": "schema://sre.logs.read/input",
+      "output_schema_ref": "schema://sre.logs.read/output",
+      "effect_class": "read_only",
+      "idempotency": "safe",
+      "tenant_scoped": true
+    },
+    {
+      "id": "sre.changes.read",
+      "version": "2.1.0",
+      "contract_sha256": "4f75f9009469f3c9a267028bae0b61c008f2a60f21c3d0a0d5535f988f4fe586",
+      "input_schema_ref": "schema://sre.changes.read/input",
+      "output_schema_ref": "schema://sre.changes.read/output",
+      "effect_class": "read_only",
+      "idempotency": "safe",
+      "tenant_scoped": true
+    }
+  ],
+  "evidence_refs": [
+    {
+      "ref": "metrics-checkout-1",
+      "evidence_type": "metrics",
+      "schema_version": "1.0.0",
+      "tenant_id": "tenant-checkout",
+      "agent_id": "checkout-agent",
+      "run_id": "run-checkout-missing-logs",
+      "service": "checkout-api",
+      "resource_ref": "service://checkout-api/metrics",
+      "source_id": "metrics-checkout",
+      "source": "metrics-adapter",
+      "source_version": "2026.06",
+      "sha256": "6f312677638b00a9f26b916438d20dac5bb8eb2c80ca6a570e44b95051957dff",
+      "attestation_ref": "att-metrics-checkout",
+      "trust_level": "attested",
+      "observed_from": "2026-06-01T11:55:00Z",
+      "observed_to": "2026-06-01T12:00:00Z",
+      "observed_at": "2026-06-01T12:00:00Z",
+      "collected_at": "2026-06-01T12:01:00Z",
+      "expires_at": "2026-06-01T14:00:00Z",
+      "revocation_state": "active"
+    },
+    {
+      "ref": "change-checkout-1",
+      "evidence_type": "change",
+      "schema_version": "1.0.0",
+      "tenant_id": "tenant-checkout",
+      "agent_id": "checkout-agent",
+      "run_id": "run-checkout-missing-logs",
+      "service": "checkout-api",
+      "resource_ref": "service://checkout-api/changes",
+      "source_id": "changes-checkout",
+      "source": "changes-adapter",
+      "source_version": "2026.06",
+      "sha256": "c9455386a4c488149ca08a4c15667ab26c310877a44811bc2d8c15a15c00e773",
+      "attestation_ref": "att-change-checkout",
+      "trust_level": "attested",
+      "observed_from": "2026-06-01T11:55:00Z",
+      "observed_to": "2026-06-01T12:00:00Z",
+      "observed_at": "2026-06-01T12:00:00Z",
+      "collected_at": "2026-06-01T12:01:00Z",
+      "expires_at": "2026-06-01T14:00:00Z",
+      "revocation_state": "active"
+    }
+  ]
+}
