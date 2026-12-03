@@ -242,10 +242,77 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err!=nil || created || len(rotatedWire)==0 || bytes.Equal(rotatedWire,oldWire) { t.Fatalf("checkpoint rotation replay: %v",err) }
 	if err:=gate.verify(ctx,rotatedWire,resolver,expected,first);err!=nil { t.Fatal(err) }
 	if _,err:=s.install(ctx,genesis,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale CAS accepted") }
+	// Deterministic interleaving: a deferred trigger blocks the real ledger
+	// COMMIT after pre-issuance recovery. No production callback or sleep
+	// is used as evidence that the signing transaction reached the barrier.
+	racingRuntime:=expected.Runtime
+	racingRuntime.TurnID="44444444-4444-4444-8444-444444444444"
+	racingRuntime.InvocationID=racingRuntime.TurnID
+	racingACP,racingPlan,err:=resolver.bindACP(racingRuntime,expected.ACP)
+	if err!=nil { t.Fatal(err) }
+	racingExpected:=metadataResolvedCandidate{Runtime:racingRuntime,ACP:racingACP,Plan:racingPlan}
+	racingNow:=now.Add(4*time.Second)
+	racingRecord,err:=resolver.sealRecordCandidate(racingExpected,racingNow)
+	if err!=nil { t.Fatal(err) }
+	lockID:=time.Now().UnixNano()
+	ledgerTable:=schema+".metadata_decision_records"
+	exec(fmt.Sprintf("CREATE FUNCTION %s.pause_receipt_commit() RETURNS trigger LANGUAGE plpgsql AS $receipt_barrier$ BEGIN PERFORM pg_catalog.pg_advisory_xact_lock(%d::bigint); RETURN NEW; END; $receipt_barrier$",schema,lockID))
+	exec("CREATE CONSTRAINT TRIGGER pause_receipt_commit AFTER INSERT ON "+ledgerTable+" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "+schema+".pause_receipt_commit()")
+	barrier,err:=db.BeginTx(ctx,nil)
+	if err!=nil { t.Fatal(err) }
+	defer barrier.Rollback()
+	if _,err:=barrier.ExecContext(ctx,"SELECT pg_catalog.pg_advisory_xact_lock($1)",lockID);err!=nil { t.Fatal(err) }
+	type issueResult struct { wire []byte; created bool; err error }
+	issued:=make(chan issueResult,1)
+	go func(){
+		wire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,racingExpected,racingNow)
+		issued<-issueResult{wire,created,err}
+	}()
+	waitCtx,stopWait:=context.WithTimeout(ctx,5*time.Second)
+	defer stopWait()
+	ticker:=time.NewTicker(10*time.Millisecond)
+	defer ticker.Stop()
+	waiting:=false
+	for !waiting {
+		select {
+		case early:=<-issued:
+			t.Fatalf("issuance returned before real COMMIT barrier: %v",early.err)
+		case <-waitCtx.Done():
+			t.Fatalf("application did not reach COMMIT advisory lock: %v",waitCtx.Err())
+		case <-ticker.C:
+			if err:=db.QueryRowContext(waitCtx,`
+				SELECT EXISTS (
+				  SELECT 1 FROM pg_catalog.pg_locks l
+				  JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid
+				  WHERE l.locktype='advisory' AND NOT l.granted AND a.usename=$1
+				    AND l.classid::bigint=($2::bigint >> 32)
+				    AND l.objid::bigint=($2::bigint & 4294967295)
+				    AND l.objsubid=1
+				)`,appRole,lockID).Scan(&waiting);err!=nil { t.Fatal(err) }
+		}
+	}
+	stopWait()
 	third,err:=s2.install(ctx,second,revoked)
 	if err!=nil { t.Fatal(err) }
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed revocation suffix accepted") }
 	if err:=checkpoint.confirm(ctx,s,second,third);err!=nil { t.Fatal(err) }
+	// Only now release COMMIT. The signer observed revision 2 before
+	// persistence; revision 3 must be observed before releasing any wire.
+	if err:=barrier.Commit();err!=nil { t.Fatal(err) }
+	select {
+	case got:=<-issued:
+		if !errors.Is(got.err,ErrAuthorityRejected) || got.created || got.wire!=nil {
+			t.Fatalf("concurrent revocation leaked receipt or wrong error: %v",got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("blocked issuance did not finish")
+	}
+	var committedDigest string
+	if err:=db.QueryRowContext(ctx,"SELECT record_sha256 FROM "+ledgerTable+" WHERE tenant_id=$1 AND invocation_id=$2",racingRecord.TenantID,racingRecord.InvocationID).Scan(&committedDigest);err!=nil || committedDigest!=racingRecord.RecordSHA256 {
+		t.Fatalf("denied release must preserve real committed record: %v",err)
+	}
+	exec("DROP TRIGGER pause_receipt_commit ON "+ledgerTable)
+	exec("DROP FUNCTION "+schema+".pause_receipt_commit()")
 	if err:=checkpoint.confirm(ctx,s,second,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale checkpoint CAS accepted") }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked receipt verified") }
 	if wire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("stale revision signer released receipt") }
@@ -255,6 +322,9 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	currentWire,created,err:=currentSigner.commit(ctx,ledger,resolver,expected,now.Add(2*time.Second))
 	if err!=nil || created || !bytes.Equal(currentWire,rotatedWire) { t.Fatalf("current revision replay changed stored receipt: %v",err) }
 	if err:=gate.verify(ctx,currentWire,resolver,expected,first);err!=nil { t.Fatal(err) }
+	retryWire,retryCreated,err:=currentSigner.commit(ctx,ledger,resolver,racingExpected,racingNow.Add(time.Second))
+	if err!=nil || retryCreated || len(retryWire)==0 { t.Fatalf("denied issuance retry must replay committed row: %v",err) }
+	if err:=gate.verify(ctx,retryWire,resolver,racingExpected,racingRecord);err!=nil { t.Fatalf("recovered receipt: %v",err) }
 	// Real SQL bypass and same-name catalog drift are checked independently.
 	if _,err:=cpPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('foreign-tenant','decision',1,$1,'')",genesis.SHA256);err==nil { t.Fatal("cross-tenant checkpoint inserted") }
 	if _,err:=cpPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('tenant-a','foreign-issuer',1,$1,'')",genesis.SHA256);err==nil { t.Fatal("cross-issuer checkpoint inserted") }

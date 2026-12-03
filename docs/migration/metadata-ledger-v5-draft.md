@@ -279,3 +279,17 @@ This is a sampled, non-atomic fence: concurrent changes between observations
 or after the final check can still race; a row can commit before final denial.
 No independent administrator custody, transport fence, live Permit or service
 wiring is claimed. Current-head CI required.
+
+## Deterministic in-flight revocation regression
+
+Extend the mandatory dual-database test with a new invocation, a deferred
+PostgreSQL constraint trigger and an independently held advisory xact lock.
+Wait for the exact application LOGIN and lock identity to appear as an
+ungranted advisory lock in pg_locks. Confirm revision 3 while the real
+revision-2 signing transaction is blocked at COMMIT, then release the lock.
+Require ErrAuthorityRejected, no receipt bytes and no created flag, and
+independently verify the committed record digest in the ledger. Rebind the
+current signer and replay the original committed record without insertion.
+This tests a concrete observed in-flight revision change (revocation of the
+historical key while the active key stays unchanged), not atomic revocation
+or transport fencing. No production test hook or weakened assertion.
