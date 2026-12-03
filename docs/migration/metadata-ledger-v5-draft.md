@@ -45,3 +45,20 @@ conflicting observations, two distinct LOGINs, forged GUC denial, append-only
 triggers and legacy outbox separation. This is not production provisioning.
 Catalog/role attestation must still be extended before registering V5 or
 connecting a service endpoint. Real test execution must be observed in CI.
+
+## Commit failure and catalog shape slice
+
+A deferred PostgreSQL constraint trigger injects an actual COMMIT failure,
+then verifies that the store returns no record and the database contains no
+row. A successful retry uses the same invocation. A third actual LOGIN is
+mapped as dispatcher: bound tenant writes fail, direct SELECT lacks ACL,
+and an intentionally granted SELECT still cannot bypass RLS by forging GUC.
+The persisted BYTEA is compared directly with the first committed envelope.
+
+A private catalog shape verifier checks exact column count/types/nullability,
+owner, FORCE RLS, PUBLIC ACL absence, primary key, CHECK count, policy and
+mutation trigger shape. Test-only DDL drift probes weaken FORCE RLS, disable
+a trigger, add a column/policy, and grant PUBLIC access; restoration must
+pass. CHECK and policy expression equivalence, handler body, runtime ACLs
+and registered V5 history remain separate mandatory gates. Do not treat
+structural proof as full attestation or enable a production writer.

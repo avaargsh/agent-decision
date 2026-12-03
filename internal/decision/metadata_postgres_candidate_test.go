@@ -1,7 +1,9 @@
 package decision
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -56,7 +59,7 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	}
 	expected := metadataResolvedCandidate{Runtime: r, ACP: boundACP, Plan: plan}
 	seed := fmt.Sprint(time.Now().UnixNano())
-	schema, roleA, roleB := "metadata_" + seed, "metadata_a_" + seed, "metadata_b_" + seed
+	schema, roleA, roleB, dispatcher := "metadata_" + seed, "metadata_a_" + seed, "metadata_b_" + seed, "metadata_d_" + seed
 	password := func(role string) string { return "ephemeral_" + role }
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -67,12 +70,12 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	exec("CREATE SCHEMA " + schema)
 	defer func() {
 		_, _ = admin.Exec("DROP SCHEMA " + schema + " CASCADE")
-		for _, role := range []string{roleA, roleB} {
+		for _, role := range []string{roleA, roleB, dispatcher} {
 			_, _ = admin.Exec("DROP OWNED BY " + role)
 			_, _ = admin.Exec("DROP ROLE " + role)
 		}
 	}()
-	for _, role := range []string{roleA, roleB} {
+	for _, role := range []string{roleA, roleB, dispatcher} {
 		exec("CREATE ROLE " + role + " LOGIN PASSWORD '" + password(role) + "'")
 	}
 	if err := MigrateInSchema(ctx, admin, schema); err != nil {
@@ -104,8 +107,10 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 		exec("GRANT SELECT ON " + schema + ".decision_tenant_logins TO " + role)
 		exec("GRANT SELECT, INSERT ON " + table + " TO " + role)
 	}
+	exec("GRANT USAGE ON SCHEMA " + schema + " TO " + dispatcher)
+	exec("GRANT SELECT ON " + schema + ".decision_tenant_logins TO " + dispatcher)
 	otherTenant := "metadata-other"
-	exec("INSERT INTO " + schema + ".decision_tenant_logins(login_role, tenant_id, login_kind) VALUES ($1,$2,'application'),($3,$4,'application')", roleA, r.TenantID, roleB, otherTenant)
+	exec("INSERT INTO " + schema + ".decision_tenant_logins(login_role, tenant_id, login_kind) VALUES ($1,$2,'application'),($3,$4,'application'),($5,NULL,'dispatcher')", roleA, r.TenantID, roleB, otherTenant, dispatcher)
 	open := func(role string) (*sql.DB, runtimeLoginBinding) {
 		t.Helper()
 		cfg, err := pgx.ParseConfig(dsn)
@@ -127,11 +132,36 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	defer dbA.Close()
 	dbB, _ := open(roleB)
 	defer dbB.Close()
+	dbD, pinD := open(dispatcher)
+	defer dbD.Close()
 	store, err := newBoundPostgresStore(dbA, schema, r.TenantID, pinA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Inject a deferred database error, not a mock commit failure. The row
+	// is visible to its own transaction before COMMIT but must roll back.
+	exec("CREATE FUNCTION " + schema + ".reject_metadata_commit_fixture() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN RAISE EXCEPTION 'injected metadata commit failure'; END; $")
+	exec("CREATE CONSTRAINT TRIGGER metadata_fail_commit AFTER INSERT ON " + table + " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".reject_metadata_commit_fixture()")
+	if got, created, err := store.saveOrGetMetadataCandidate(ctx, resolver, expected, now); !errors.Is(err, ErrStoreUnavailable) || !strings.Contains(err.Error(), "commit metadata candidate") || !strings.Contains(err.Error(), "injected metadata commit failure") || created || got != (metadataRecordCandidate{}) {
+		t.Fatalf("commit failure leaked record or unexpected failure: %v", err)
+	}
+	var count int
+	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("failed commit left rows: %d %v", count, err)
+	}
+	exec("DROP TRIGGER metadata_fail_commit ON " + table)
+	exec("DROP FUNCTION " + schema + ".reject_metadata_commit_fixture()")
+	// A dispatcher cannot be repurposed as a tenant store even with a valid
+	// LOGIN pin and an independently valid candidate.
+	dispatcherStore, err := newBoundPostgresStore(dbD, schema, r.TenantID, pinD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, created, err := dispatcherStore.saveOrGetMetadataCandidate(ctx, resolver, expected, now); !errors.Is(err, ErrCatalogDrift) || created || got != (metadataRecordCandidate{}) {
+		t.Fatalf("dispatcher accepted as tenant store: %v", err)
+	}
 	type outcome struct {
 		record metadataRecordCandidate
 		created bool
@@ -174,10 +204,43 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if got, created, err := store.saveOrGetMetadataCandidate(ctx, resolver, changed, now); !errors.Is(err, ErrConflict) || created || got != (metadataRecordCandidate{}) {
 		t.Fatalf("different observation must conflict: %v", err)
 	}
-	var count int
 	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("unexpected ledger row count: %d %v", count, err)
 	}
+
+	// Prove BYTEA is precisely the first committed canonical envelope.
+	want, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted []byte
+	if err := admin.QueryRowContext(ctx, "SELECT payload FROM "+table).Scan(&persisted); err != nil || !bytes.Equal(persisted, want) {
+		t.Fatalf("canonical bytes did not survive PostgreSQL: %v", err)
+	}
+	// Dispatcher has no ACL grant, and even an accidental SELECT grant
+	// cannot turn a dispatcher mapping into a tenant RLS identity.
+	if err := dbD.QueryRowContext(ctx, "SELECT count(*) FROM metadata_decision_records").Scan(&count); err == nil {
+		t.Fatal("dispatcher has metadata read grant")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("unexpected dispatcher read failure: %v", err)
+		}
+	}
+	exec("GRANT SELECT ON " + table + " TO " + dispatcher)
+	dtx, err := dbD.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dtx.Rollback()
+	if _, err := dtx.ExecContext(ctx, "SELECT pg_catalog.set_config('decision.tenant_id',$1,true)", r.TenantID); err != nil {
+		t.Fatal(err)
+	}
+	if err := dtx.QueryRowContext(ctx, "SELECT count(*) FROM metadata_decision_records").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("dispatcher GUC forged read: %d %v", count, err)
+	}
+	_ = dtx.Rollback()
+	exec("REVOKE SELECT ON " + table + " FROM " + dispatcher)
 	// Restricted tenant B forges the GUC; the authenticated LOGIN still
 	// cannot read tenant A's row or insert a second A row.
 	foreign, err := dbB.BeginTx(ctx, nil)
@@ -204,6 +267,39 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	for _, query := range []string{"UPDATE "+table+" SET payload = payload", "DELETE FROM "+table, "TRUNCATE "+table} {
 		if _, err := admin.ExecContext(ctx, query); err == nil {
 			t.Fatalf("append-only trigger accepted mutation: %s", query)
+		}
+	}
+
+	// Candidate catalog shape checks are not a substitute for the complete
+	// V5 catalog/role attestation. Exercise them with actual DDL drift.
+	checkShape := func() error {
+		tx, err := admin.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, "SET LOCAL search_path TO " + schema + ", pg_catalog, pg_temp"); err != nil {
+			return err
+		}
+		return verifyMetadataCandidateCatalogShape(ctx, tx)
+	}
+	if err := checkShape(); err != nil {
+		t.Fatalf("candidate catalog shape: %v", err)
+	}
+	for _, drift := range []struct{ weaken, restore string }{
+		{"ALTER TABLE " + table + " NO FORCE ROW LEVEL SECURITY", "ALTER TABLE " + table + " FORCE ROW LEVEL SECURITY"},
+		{"ALTER TABLE " + table + " DISABLE TRIGGER metadata_records_no_update", "ALTER TABLE " + table + " ENABLE TRIGGER metadata_records_no_update"},
+		{"ALTER TABLE " + table + " ADD COLUMN extra text", "ALTER TABLE " + table + " DROP COLUMN extra"},
+		{"CREATE POLICY unexpected_metadata ON " + table + " FOR SELECT USING (true)", "DROP POLICY unexpected_metadata ON " + table},
+		{"GRANT SELECT ON " + table + " TO PUBLIC", "REVOKE SELECT ON " + table + " FROM PUBLIC"},
+	} {
+		exec(drift.weaken)
+		if err := checkShape(); !errors.Is(err, ErrCatalogDrift) {
+			t.Fatalf("catalog shape accepted drift %s: %v", drift.weaken, err)
+		}
+		exec(drift.restore)
+		if err := checkShape(); err != nil {
+			t.Fatalf("catalog shape rejected restored schema: %v", err)
 		}
 	}
 	// Legacy outbox must remain untouched by metadata transactions.
