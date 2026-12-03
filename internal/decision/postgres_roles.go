@@ -215,6 +215,27 @@ func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema st
 			return fmt.Errorf("%w: unexpected effective table/column grants on %s", ErrCatalogDrift, item.table)
 		}
 	}
+	if err := verifyUnreviewedDatabaseAccessTx(ctx, tx, schema, metadataV5, false); err != nil {
+		return err
+	}
+
+	if err := verifyRuntimeLoginKindTx(ctx, tx, string(role)); err != nil {
+		return err
+	}
+
+	// Explicitly reject schema owners via owner-membership check above.
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: complete runtime role privilege check: %v", ErrCatalogDrift, err)
+	}
+	return nil
+}
+
+
+// Shared effective-access audit; the caller first verifies all allowed table
+// ACLs and the actual LOGIN. Trust roles have a disjoint two-table allowlist.
+// Existing application/dispatcher behavior is preserved, including denial
+// of any effective access to the trust relations.
+func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema string, metadataV5, trustOnly bool) error {
 	// An allowlisted table ACL alone is insufficient: a second table, view,
 	// foreign table, materialized view or sequence in the same schema could
 	// expose additional tenant data through an unintended grant. Check effective
@@ -226,8 +247,13 @@ func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema st
 			SELECT 1 FROM pg_catalog.pg_class AS rel
 			JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 			WHERE ns.nspname = $1
-			  AND rel.relname NOT IN ('schema_migrations', 'decision_tenant_logins', 'decision_records', 'outbox_events')
-			  AND NOT ($2::boolean AND rel.relname = 'metadata_decision_records')
+			  AND NOT (
+			    ($3::boolean AND rel.relname IN ('metadata_receipt_trust_history','metadata_receipt_trust_logins'))
+			    OR (NOT $3::boolean AND (
+			      rel.relname IN ('schema_migrations','decision_tenant_logins','decision_records','outbox_events')
+			      OR ($2::boolean AND rel.relname='metadata_decision_records')
+			    ))
+			  )
 			  AND CASE
 			    WHEN rel.relkind = 'S' THEN
 			      pg_catalog.has_sequence_privilege(current_user, rel.oid, 'USAGE')
@@ -253,7 +279,7 @@ func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema st
 			    ELSE false
 			  END
 		)
-	`, schema, metadataV5).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
+	`, schema, metadataV5, trustOnly).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
 		return fmt.Errorf("%w: unexpected effective access to unreviewed schema relation", ErrCatalogDrift)
 	}
 
@@ -369,17 +395,8 @@ func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema st
 		return fmt.Errorf("%w: effective access to an unreviewed external schema object", ErrCatalogDrift)
 	}
 
-	if err := verifyRuntimeLoginKindTx(ctx, tx, string(role)); err != nil {
-		return err
-	}
-
-	// Explicitly reject schema owners via owner-membership check above.
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%w: complete runtime role privilege check: %v", ErrCatalogDrift, err)
-	}
 	return nil
 }
-
 
 // verifyRuntimeTransactionIdentity verifies the actual backend of tx, not
 // a separate pool checkout. The role/ownership checks are shared with the

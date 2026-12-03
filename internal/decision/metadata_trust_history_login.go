@@ -13,8 +13,8 @@ const (
 )
 
 // Check the same authenticated backend used by the history operation.
-// This is a candidate relation-bound ACL and identity gate, not a complete
-// V6 schema or external routine/role attestation.
+// Verify allowed ACLs and disallow effective access to all unreviewed
+// relations, routines and external namespaces. V6 registration is separate.
 func (s *metadataTrustHistoryStore) verifyTrustLoginTx(ctx context.Context,tx *sql.Tx) error {
 	if err:=verifyRuntimeTransactionIdentity(ctx,tx,s.schema,&s.binding);err!=nil { return err }
 	if err:=verifyMetadataTrustCatalog(ctx,tx);err!=nil { return err }
@@ -49,5 +49,5 @@ func (s *metadataTrustHistoryStore) verifyTrustLoginTx(ctx context.Context,tx *s
 		`,s.schema,rel.name,rel.cols,rel.insert).Scan(&ok)
 		if err!=nil || !ok { return fmt.Errorf("%w: trust relation ACL %s",ErrCatalogDrift,rel.name) }
 	}
-	return nil
+	return verifyUnreviewedDatabaseAccessTx(ctx,tx,s.schema,false,true)
 }

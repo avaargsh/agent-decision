@@ -204,3 +204,16 @@ checks so catalog and hash-chain denial are tested independently. PostgreSQL
 16 exact deparser values still need current-head execution. This is not full
 schema role allowlisting, registered V6 migration, an atomic privileged DDL
 fence or externally durable checkpoint custody.
+
+## Trust role global effective access audit
+
+Reuse the legacy runtime's unreviewed relation/routine/external namespace
+checks in the trust LOGIN transaction, with a disjoint two-relation allowlist.
+Trust publisher/reader cannot have effective rights on DecisionRecord,
+Metadata Ledger, Outbox or any other relation, sequence or callable routine.
+The old V4/V5 runtime allowlist remains unchanged and excludes trust tables.
+Eight real grant/revoke regressions cover legacy business tables, V5 ledger,
+column grants, views, sequences, PUBLIC SECURITY DEFINER EXECUTE, external
+relation rights and external schema CREATE. Exact-head execution remains
+required. V6 is still not registered; external checkpoint custody and
+cross-process signer fencing remain separate gates.

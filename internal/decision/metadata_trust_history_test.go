@@ -146,6 +146,38 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	exec("REVOKE UPDATE (payload) ON "+table+" FROM "+pubRole)
 	if _,_,err:=reopened.load(ctx,third);err!=nil { t.Fatalf("restored reader: %v",err) }
 
+	// Trust roles must not gain business data, extra relations or callable
+	// routines. The same shared audit also protects legacy runtime roles.
+	extra:=schema+".trust_extra"
+	view:=schema+".trust_extra_view"
+	sequence:=schema+".trust_extra_seq"
+	fn:=schema+".trust_extra_fn()"
+	external:=schema+"_external"
+	exec("CREATE TABLE "+extra+" (payload text)")
+	exec("CREATE VIEW "+view+" AS SELECT payload FROM "+extra)
+	exec("CREATE SEQUENCE "+sequence)
+	exec("CREATE FUNCTION "+fn+" RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'")
+	exec("REVOKE ALL ON FUNCTION "+fn+" FROM PUBLIC")
+	exec("CREATE SCHEMA "+external)
+	defer db.Exec("DROP SCHEMA "+external+" CASCADE")
+	exec("CREATE TABLE "+external+".hidden (payload text)")
+	exec("GRANT USAGE ON SCHEMA "+external+" TO "+readRole)
+	for _,drift:=range []struct{ grant,revoke string }{
+		{"GRANT SELECT ON "+schema+".decision_records TO "+readRole,"REVOKE SELECT ON "+schema+".decision_records FROM "+readRole},
+		{"GRANT SELECT ON "+schema+".metadata_decision_records TO "+readRole,"REVOKE SELECT ON "+schema+".metadata_decision_records FROM "+readRole},
+		{"GRANT SELECT (payload) ON "+extra+" TO "+readRole,"REVOKE SELECT (payload) ON "+extra+" FROM "+readRole},
+		{"GRANT SELECT ON "+view+" TO "+readRole,"REVOKE SELECT ON "+view+" FROM "+readRole},
+		{"GRANT USAGE ON SEQUENCE "+sequence+" TO "+readRole,"REVOKE USAGE ON SEQUENCE "+sequence+" FROM "+readRole},
+		{"GRANT EXECUTE ON FUNCTION "+fn+" TO PUBLIC","REVOKE EXECUTE ON FUNCTION "+fn+" FROM PUBLIC"},
+		{"GRANT SELECT (payload) ON "+external+".hidden TO "+readRole,"REVOKE SELECT (payload) ON "+external+".hidden FROM "+readRole},
+		{"GRANT CREATE ON SCHEMA "+external+" TO "+readRole,"REVOKE CREATE ON SCHEMA "+external+" FROM "+readRole},
+	} {
+		exec(drift.grant)
+		if _,_,err:=reopened.load(ctx,third);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("unexpected access accepted: %s: %v",drift.grant,err) }
+		exec(drift.revoke)
+		if _,_,err:=reopened.load(ctx,third);err!=nil { t.Fatalf("restored allowlist rejected: %s: %v",drift.revoke,err) }
+	}
+
 	// Exercise actual DDL drift through the same read transaction used by
 	// the restricted store, not just an owner-only diagnostic.
 	mapping:=schema+".metadata_receipt_trust_logins"
