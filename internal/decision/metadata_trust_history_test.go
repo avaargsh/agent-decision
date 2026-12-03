@@ -96,6 +96,60 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err!=nil { t.Fatal(err) }
 	if _,_,err:=s.load(ctx,genesis);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("missing genesis accepted") }
 	if err:=s.initialize(ctx,initial);err!=nil { t.Fatal(err) }
+	// Separate database, separate authenticated identities. Fixture databases
+	// share a PostgreSQL cluster; production independent custody is not proved.
+	checkDBName:=schema+"_anchor"
+	checkSchema:="anchor"
+	checkPub,checkRead:=schema+"_ap",schema+"_ar"
+	exec("CREATE DATABASE "+checkDBName)
+	defer func(){
+		_,_=db.Exec("DROP DATABASE "+checkDBName+" WITH (FORCE)")
+		_,_=db.Exec("DROP ROLE "+checkPub)
+		_,_=db.Exec("DROP ROLE "+checkRead)
+	}()
+	checkCfg,err:=pgx.ParseConfig(dsn)
+	if err!=nil { t.Fatal(err) }
+	checkCfg.Database=checkDBName
+	checkAdmin:=stdlib.OpenDB(*checkCfg)
+	defer checkAdmin.Close()
+	checkExec:=func(q string){t.Helper();if _,err:=checkAdmin.ExecContext(ctx,q);err!=nil { t.Fatal(err) }}
+	checkExec("CREATE SCHEMA "+checkSchema)
+	checkExec("CREATE TABLE anchor.receipt_checkpoints (tenant_id text NOT NULL, issuer text NOT NULL, revision bigint NOT NULL CHECK(revision BETWEEN 1 AND 256), digest text NOT NULL CHECK(digest ~ '^[a-f0-9]{64}$'), previous_digest text NOT NULL, PRIMARY KEY(tenant_id,issuer,revision))")
+	checkExec("REVOKE ALL ON anchor.receipt_checkpoints FROM PUBLIC")
+	checkExec("CREATE FUNCTION anchor.reject_checkpoint_mutation() RETURNS trigger LANGUAGE plpgsql AS $checkpoint_guard$ BEGIN RAISE EXCEPTION 'checkpoint is append-only'; END; $checkpoint_guard$")
+	for _,event:=range []string{"UPDATE","DELETE","TRUNCATE"} {
+		level:="ROW"
+		if event=="TRUNCATE" { level="STATEMENT" }
+		checkExec("CREATE TRIGGER guard_"+event+" BEFORE "+event+" ON anchor.receipt_checkpoints FOR EACH "+level+" EXECUTE FUNCTION anchor.reject_checkpoint_mutation()")
+	}
+	for _,role:=range []string{checkPub,checkRead} {
+		checkExec("CREATE ROLE "+role+" LOGIN PASSWORD 'ephemeral_"+role+"'")
+		checkExec("GRANT USAGE ON SCHEMA anchor TO "+role)
+		checkExec("GRANT SELECT ON anchor.receipt_checkpoints TO "+role)
+	}
+	checkExec("GRANT INSERT ON anchor.receipt_checkpoints TO "+checkPub)
+	openCheck:=func(role string,publish bool)(*metadataCheckpointStore,*sql.DB){
+		t.Helper()
+		cfg,err:=pgx.ParseConfig(dsn)
+		if err!=nil { t.Fatal(err) }
+		cfg.Database,cfg.User,cfg.Password=checkDBName,role,"ephemeral_"+role
+		cfg.RuntimeParams["search_path"]="anchor, pg_catalog, pg_temp"
+		pool:=stdlib.OpenDB(*cfg)
+		pin:=runtimeLoginBinding{RoleName:role,Database:checkDBName}
+		if err:=checkAdmin.QueryRowContext(ctx,"SELECT oid FROM pg_catalog.pg_roles WHERE rolname=$1",role).Scan(&pin.RoleOID);err!=nil { pool.Close();t.Fatal(err) }
+		anchor,err:=newMetadataCheckpointStore(pool,checkSchema,"tenant-a","decision",pin,genesis,publish)
+		if err!=nil { pool.Close();t.Fatal(err) }
+		return anchor,pool
+	}
+	checkpoint,cpPool:=openCheck(checkPub,true)
+	defer cpPool.Close()
+	checkpoint2,cpPool2:=openCheck(checkPub,true)
+	defer cpPool2.Close()
+	checkReader,crPool:=openCheck(checkRead,false)
+	defer crPool.Close()
+	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("missing independent checkpoint accepted") }
+	if err:=checkpoint.confirm(ctx,s,metadataTrustAnchor{},genesis);err!=nil { t.Fatal(err) }
+	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=genesis { t.Fatalf("confirmed genesis recovery: %v",err) }
 	if err:=s.initialize(ctx,initial);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("duplicate genesis accepted") }
 	type result struct{ anchor metadataTrustAnchor; err error }
 	results:=make(chan result,2)
@@ -112,15 +166,31 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 		if result.err==nil { second=result.anchor;winners++ } else if !errors.Is(result.err,ErrAuthorityRejected) { t.Fatal(result.err) }
 	}
 	if winners!=1 || second.Revision!=2 { t.Fatalf("CAS winners: %d",winners) }
+	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed history accepted") }
+	if err:=checkReader.confirm(ctx,s,genesis,second);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("checkpoint reader published") }
+	confirmResults:=make(chan error,2)
+	for _,writer:=range []*metadataCheckpointStore{checkpoint,checkpoint2} {
+		wg.Add(1)
+		go func(w *metadataCheckpointStore){defer wg.Done();confirmResults<-w.confirm(ctx,s,genesis,second)}(writer)
+	}
+	wg.Wait()
+	close(confirmResults)
+	confirmed:=0
+	for err:=range confirmResults { if err==nil { confirmed++ } else if !errors.Is(err,ErrAuthorityRejected) { t.Fatal(err) } }
+	if confirmed!=1 { t.Fatalf("checkpoint CAS winners: %d",confirmed) }
+	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=second { t.Fatalf("confirmed rotation recovery: %v",err) }
 	if _,err:=s.install(ctx,genesis,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale CAS accepted") }
 	third,err:=s2.install(ctx,second,revoked)
 	if err!=nil { t.Fatal(err) }
+	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed revocation suffix accepted") }
+	if err:=checkpoint.confirm(ctx,s,second,third);err!=nil { t.Fatal(err) }
+	if err:=checkpoint.confirm(ctx,s,second,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale checkpoint CAS accepted") }
 	if _,err:=s.install(ctx,third,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revocation reversed") }
 	// A new store and connection reconstruct current state using an external
 	// minimum checkpoint. No cached in-process revision is reused.
 	reopened,err:=newMetadataTrustHistoryStore(reader,schema,"tenant-a","decision",genesis,readerPin,metadataTrustReader)
 	if err!=nil { t.Fatal(err) }
-	authority,head,err:=reopened.load(ctx,third)
+	authority,head,err:=checkReader.recover(ctx,reopened)
 	if err!=nil || head!=third { t.Fatalf("restart recovery: %v",err) }
 	if _,err:=authority.bindSigner(privateA);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked signer restored") }
 	if _,err:=authority.bindSigner(privateB);err!=nil { t.Fatal(err) }
@@ -206,7 +276,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_delete");err!=nil { t.Fatal(err) }
 	if _,err:=db.ExecContext(ctx,"DELETE FROM "+table+" WHERE revision=3");err!=nil { t.Fatal(err) }
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" ENABLE TRIGGER metadata_trust_no_delete");err!=nil { t.Fatal(err) }
-	if _,_,err:=reopened.load(ctx,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("rollback behind checkpoint accepted") }
+	if _,_,err:=checkReader.recover(ctx,reopened);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("rollback behind independent checkpoint accepted") }
 	if _,_,err:=reopened.load(ctx,second);err!=nil { t.Fatalf("older valid prefix rejected: %v",err) }
 	// Same-index payload substitution must fail even with a valid prefix.
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_update");err!=nil { t.Fatal(err) }

@@ -231,3 +231,21 @@ replay, and reciprocal runtime/trust role isolation. Trust LOGIN transactions
 still require separate role proof and do not themselves read migration
 history; deployment must run the independent V6 catalog gate. No production
 upgrade, external checkpoint custody or cross-instance issuance fence.
+
+## Independent checkpoint database candidate
+
+A separately provisioned PostgreSQL database holds append-only confirmed
+revision/digest history with distinct publisher and reader LOGINs. The
+publisher confirms an explicitly proposed exact head only after replaying
+history against the prior checkpoint, then uses unique revision CAS. Recovery
+requires exact head equality and reads the checkpoint twice; missing or
+unconfirmed history, stale CAS and rollback behind a confirmed head deny.
+The existing mandatory PostgreSQL test provisions two real databases in one
+cluster, tests concurrent confirmation and independent reader recovery, and
+simulates history rollback while checkpoint remains intact. This proves
+logical database separation, not separate infrastructure/administrator
+custody or production checkpoint catalog/role attestation. The fixture has
+one tenant/issuer; multi-tenant checkpoint RLS, physical isolation, signed
+publication, cross-instance signing fence and service wiring are not proved.
+Neither a second read nor a hash chain prevents coordinated privileged
+rollback of both databases. No production release is enabled.
