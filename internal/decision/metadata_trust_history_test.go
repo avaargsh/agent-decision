@@ -17,6 +17,12 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+func checkpointSignerCommitForTest(ctx context.Context,signer *metadataCheckpointSigner,store *PostgresStore,resolver *metadataCandidateResolver,expected metadataResolvedCandidate,now time.Time)([]byte,bool,error) {
+	var wire []byte
+	created,err:=signer.commitAndDeliver(ctx,store,resolver,expected,now,func(value []byte)error{wire=bytes.Clone(value);return nil})
+	return wire,created,err
+}
+
 func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	dsn:=os.Getenv("DATABASE_URL")
 	if dsn=="" { t.Skip("DATABASE_URL is not configured") }
@@ -200,7 +206,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	oldSigner,err:=gate.bindSigner(ctx,privateA)
 	if err!=nil { t.Fatal(err) }
 	now:=time.Now().UTC().Truncate(time.Microsecond)
-	oldWire,created,err:=oldSigner.commit(ctx,ledger,resolver,expected,now)
+	oldWire,created,err:=checkpointSignerCommitForTest(ctx,oldSigner,ledger,resolver,expected,now)
 	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("checkpoint-bound first commit: %v",err) }
 	first,err:=resolver.sealRecordCandidate(expected,now)
 	if err!=nil { t.Fatal(err) }
@@ -222,7 +228,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	}
 	if winners!=1 || second.Revision!=2 { t.Fatalf("CAS winners: %d",winners) }
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed history accepted") }
-	if wire,created,err:=oldSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("unconfirmed rotation released receipt") }
+	if wire,created,err:=checkpointSignerCommitForTest(ctx,oldSigner,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("unconfirmed rotation released receipt") }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed rotation allowed verification") }
 	if err:=checkReader.confirm(ctx,s,genesis,second);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("checkpoint reader published") }
 	confirmResults:=make(chan error,2)
@@ -236,11 +242,11 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	for err:=range confirmResults { if err==nil { confirmed++ } else if !errors.Is(err,ErrAuthorityRejected) { t.Fatal(err) } }
 	if confirmed!=1 { t.Fatalf("checkpoint CAS winners: %d",confirmed) }
 	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=second { t.Fatalf("confirmed rotation recovery: %v",err) }
-	if wire,created,err:=oldSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("old checkpoint signer released receipt") }
+	if wire,created,err:=checkpointSignerCommitForTest(ctx,oldSigner,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("old checkpoint signer released receipt") }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);err!=nil { t.Fatalf("verify-only historical receipt rejected: %v",err) }
 	rotatedSigner,err:=gate.bindSigner(ctx,privateB)
 	if err!=nil { t.Fatal(err) }
-	rotatedWire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,expected,now.Add(time.Second))
+	rotatedWire,created,err:=checkpointSignerCommitForTest(ctx,rotatedSigner,ledger,resolver,expected,now.Add(time.Second))
 	if err!=nil || created || len(rotatedWire)==0 || bytes.Equal(rotatedWire,oldWire) { t.Fatalf("checkpoint rotation replay: %v",err) }
 	if err:=gate.verify(ctx,rotatedWire,resolver,expected,first);err!=nil { t.Fatal(err) }
 	if _,err:=s.install(ctx,genesis,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale CAS accepted") }
@@ -269,7 +275,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	type issueResult struct { wire []byte; created bool; err error }
 	issued:=make(chan issueResult,1)
 	go func(){
-		wire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,racingExpected,racingNow)
+		wire,created,err:=checkpointSignerCommitForTest(ctx,rotatedSigner,ledger,resolver,racingExpected,racingNow)
 		issued<-issueResult{wire,created,err}
 	}()
 	waitCtx,stopWait:=context.WithTimeout(ctx,5*time.Second)
@@ -299,9 +305,31 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	third,err:=s2.install(ctx,second,revoked)
 	if err!=nil { t.Fatal(err) }
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed revocation suffix accepted") }
-	if err:=checkpoint.confirm(ctx,s,second,third);err!=nil { t.Fatal(err) }
-	// Only now release COMMIT. The signer observed revision 2 before
-	// persistence; revision 3 must be observed before releasing any wire.
+	confirmDone:=make(chan error,1)
+	go func(){confirmDone<-checkpoint.confirm(ctx,s,second,third)}()
+	// The publisher must be waiting for the signer's shared transaction fence.
+	var scopeLock int64
+	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.hashtextextended(pg_catalog.json_build_array($1::text,$2::text)::text,0)","tenant-a","decision").Scan(&scopeLock);err!=nil { t.Fatal(err) }
+	waitConfirm:=false
+	for !waitConfirm {
+		select {
+		case err:=<-confirmDone:
+			t.Fatalf("checkpoint confirmation escaped active signer fence: %v",err)
+		case <-waitCtx.Done():
+			t.Fatalf("publisher did not wait on shared signer fence: %v",waitCtx.Err())
+		case <-ticker.C:
+			if err:=checkAdmin.QueryRowContext(waitCtx,`
+				SELECT EXISTS (
+				  SELECT 1 FROM pg_catalog.pg_locks l
+				  JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid
+				  WHERE l.locktype='advisory' AND NOT l.granted
+				    AND a.usename=$1 AND a.datname=$2
+				    AND l.classid::bigint=($3::bigint >> 32)
+				    AND l.objid::bigint=($3::bigint & 4294967295)
+				    AND l.objsubid=1
+				)`,checkPub,checkDBName,scopeLock).Scan(&waitConfirm);err!=nil { t.Fatal(err) }
+		}
+	}
 	if err:=barrier.Commit();err!=nil { t.Fatal(err) }
 	select {
 	case got:=<-issued:
@@ -311,6 +339,12 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("blocked issuance did not finish")
 	}
+	select {
+	case err:=<-confirmDone:
+		if err!=nil { t.Fatalf("serialized checkpoint confirmation: %v",err) }
+	case <-ctx.Done():
+		t.Fatal("checkpoint publisher did not resume after signer fence")
+	}
 	var committedDigest string
 	if err:=db.QueryRowContext(ctx,"SELECT record_sha256 FROM "+ledgerTable+" WHERE tenant_id=$1 AND invocation_id=$2",racingRecord.TenantID,racingRecord.InvocationID).Scan(&committedDigest);err!=nil || committedDigest!=racingRecord.RecordSHA256 {
 		t.Fatalf("denied release must preserve real committed record: %v",err)
@@ -319,14 +353,14 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	exec("DROP SCHEMA "+barrierSchema+" CASCADE")
 	if err:=checkpoint.confirm(ctx,s,second,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale checkpoint CAS accepted") }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked receipt verified") }
-	if wire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("stale revision signer released receipt") }
+	if wire,created,err:=checkpointSignerCommitForTest(ctx,rotatedSigner,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("stale revision signer released receipt") }
 	if _,err:=gate.bindSigner(ctx,privateA);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked signer rebound") }
 	currentSigner,err:=gate.bindSigner(ctx,privateB)
 	if err!=nil { t.Fatal(err) }
-	currentWire,created,err:=currentSigner.commit(ctx,ledger,resolver,expected,now.Add(2*time.Second))
+	currentWire,created,err:=checkpointSignerCommitForTest(ctx,currentSigner,ledger,resolver,expected,now.Add(2*time.Second))
 	if err!=nil || created || !bytes.Equal(currentWire,rotatedWire) { t.Fatalf("current revision replay changed stored receipt: %v",err) }
 	if err:=gate.verify(ctx,currentWire,resolver,expected,first);err!=nil { t.Fatal(err) }
-	retryWire,retryCreated,err:=currentSigner.commit(ctx,ledger,resolver,racingExpected,racingNow.Add(time.Second))
+	retryWire,retryCreated,err:=checkpointSignerCommitForTest(ctx,currentSigner,ledger,resolver,racingExpected,racingNow.Add(time.Second))
 	if err!=nil || retryCreated || len(retryWire)==0 { t.Fatalf("denied issuance retry must replay committed row: %v",err) }
 	if err:=gate.verify(ctx,retryWire,resolver,racingExpected,racingRecord);err!=nil { t.Fatalf("recovered receipt: %v",err) }
 	// Real SQL bypass and same-name catalog drift are checked independently.

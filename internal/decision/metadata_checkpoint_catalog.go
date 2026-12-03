@@ -16,7 +16,7 @@ func verifyMetadataCheckpointCatalog(ctx context.Context, tx *sql.Tx) error {
 		force bool
 		checks, policies, triggers int
 	}{
-		{"receipt_checkpoints", "tenant_id:text,issuer:text,revision:bigint,digest:text,previous_digest:text", "tenant_id,issuer,revision", true, 4, 2, 3},
+		{"receipt_checkpoints", "tenant_id:text,issuer:text,revision:bigint,digest:text,previous_digest:text", "tenant_id,issuer,revision", true, 4, 2, 4},
 		{"receipt_checkpoint_logins", "login_role:name,tenant_id:text,issuer:text,login_kind:text", "login_role", false, 3, 1, 0},
 	} {
 		var ok bool
@@ -96,15 +96,18 @@ func verifyMetadataCheckpointCatalog(ctx context.Context, tx *sql.Tx) error {
 	}
 	var ok bool
 	err:=tx.QueryRowContext(ctx,`
-		SELECT count(*)=3 FROM pg_catalog.pg_trigger t
+		SELECT count(*)=4
+		  AND count(*) FILTER (WHERE t.tgfoid=pg_catalog.to_regprocedure('reject_checkpoint_mutation()')
+		    AND ((t.tgname='checkpoint_no_update' AND t.tgtype=19)
+		      OR (t.tgname='checkpoint_no_delete' AND t.tgtype=11)
+		      OR (t.tgname='checkpoint_no_truncate' AND t.tgtype=34)))=3
+		  AND count(*) FILTER (WHERE t.tgname='checkpoint_insert_fence'
+		    AND t.tgfoid=pg_catalog.to_regprocedure('lock_checkpoint_scope()') AND t.tgtype=7)=1
+		FROM pg_catalog.pg_trigger t
 		WHERE t.tgrelid=pg_catalog.to_regclass('receipt_checkpoints')
 		  AND NOT t.tgisinternal AND t.tgenabled='O'
-		  AND t.tgfoid=pg_catalog.to_regprocedure('reject_checkpoint_mutation()')
 		  AND t.tgqual IS NULL AND t.tgattr::text='' AND t.tgnargs=0
 		  AND t.tgconstraint=0 AND NOT t.tgdeferrable AND NOT t.tginitdeferred
-		  AND ((t.tgname='checkpoint_no_update' AND t.tgtype=19)
-		    OR (t.tgname='checkpoint_no_delete' AND t.tgtype=11)
-		    OR (t.tgname='checkpoint_no_truncate' AND t.tgtype=34))
 	`).Scan(&ok)
 	if err!=nil || !ok { return fmt.Errorf("%w: checkpoint triggers: %v",ErrCatalogDrift,err) }
 	var source string
@@ -122,6 +125,25 @@ func verifyMetadataCheckpointCatalog(ctx context.Context, tx *sql.Tx) error {
 END;`
 	if err!=nil || !ok || strings.TrimSpace(source)!=expected {
 		return fmt.Errorf("%w: checkpoint handler source/attributes: %v",ErrCatalogDrift,err)
+	}
+	var lockSource string
+	err=tx.QueryRowContext(ctx,`
+		SELECT p.prosrc,p.pronargs=0 AND p.prokind='f'
+		  AND p.prolang=(SELECT oid FROM pg_catalog.pg_language WHERE lanname='plpgsql')
+		  AND p.prorettype='pg_catalog.trigger'::pg_catalog.regtype
+		  AND p.provolatile='v' AND NOT p.prosecdef AND p.proconfig IS NULL
+		  AND p.proowner=(SELECT nspowner FROM pg_catalog.pg_namespace WHERE nspname=pg_catalog.current_schema())
+		  AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,pg_catalog.acldefault('f',p.proowner))) a WHERE a.grantee=0)
+		FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure('lock_checkpoint_scope()')
+	`).Scan(&lockSource,&ok)
+	const expectedLock=`BEGIN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended(pg_catalog.json_build_array(NEW.tenant_id, NEW.issuer)::text, 0)
+    );
+    RETURN NEW;
+END;`
+	if err!=nil || !ok || strings.TrimSpace(lockSource)!=expectedLock {
+		return fmt.Errorf("%w: checkpoint insert fence handler: %v",ErrCatalogDrift,err)
 	}
 	return nil
 }

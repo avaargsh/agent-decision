@@ -293,3 +293,23 @@ current signer and replay the original committed record without insertion.
 This tests a concrete observed in-flight revision change (revocation of the
 historical key while the active key stays unchanged), not atomic revocation
 or transport fencing. No production test hook or weakened assertion.
+
+## Linearizable checkpoint issuance fence candidate
+
+Checkpoint reads used for issuance hold a PostgreSQL transaction-level shared
+advisory lock keyed by the canonical JSON tuple (tenant, issuer). Every
+checkpoint INSERT acquires the matching exclusive lock through an attested
+BEFORE INSERT trigger; the publisher API also acquires it before reloading
+history and appending the confirmed head. Thus direct INSERT cannot bypass
+serialization. The receipt path holds the shared transaction across the real
+Decision ledger commit, post-commit trust-history revalidation and a synchronous
+delivery callback. A concurrent confirmation waits; an unconfirmed history
+suffix observed before delivery causes denial, and an idempotent retry after
+confirmation can replay the durable row. The mandatory PostgreSQL test proves
+the publisher is actually waiting in pg_locks while the signer is blocked at
+Decision COMMIT, then verifies no bytes are delivered and the publisher
+proceeds after the signer releases the fence. This coordinates only actors
+using the same Checkpoint PostgreSQL authority and callback contract. Network
+failure after partial writes, database failover/lock loss, independent
+administrator compromise, and Guard/PEP effect fencing still need separate
+validation. No production HTTP handler or rollout is enabled.

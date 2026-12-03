@@ -5,6 +5,15 @@ BEGIN
 END;
 $checkpoint_guard$;
 REVOKE ALL ON FUNCTION reject_checkpoint_mutation() FROM PUBLIC;
+CREATE FUNCTION lock_checkpoint_scope() RETURNS trigger LANGUAGE plpgsql AS $checkpoint_lock$
+BEGIN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended(pg_catalog.json_build_array(NEW.tenant_id, NEW.issuer)::text, 0)
+    );
+    RETURN NEW;
+END;
+$checkpoint_lock$;
+REVOKE ALL ON FUNCTION lock_checkpoint_scope() FROM PUBLIC;
 CREATE TABLE receipt_checkpoints (
     tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
     issuer TEXT NOT NULL CHECK (issuer <> ''),
@@ -14,6 +23,8 @@ CREATE TABLE receipt_checkpoints (
     PRIMARY KEY (tenant_id, issuer, revision)
 );
 REVOKE ALL ON TABLE receipt_checkpoints FROM PUBLIC;
+CREATE TRIGGER checkpoint_insert_fence BEFORE INSERT ON receipt_checkpoints
+FOR EACH ROW EXECUTE FUNCTION lock_checkpoint_scope();
 CREATE TRIGGER checkpoint_no_update BEFORE UPDATE ON receipt_checkpoints
 FOR EACH ROW EXECUTE FUNCTION reject_checkpoint_mutation();
 CREATE TRIGGER checkpoint_no_delete BEFORE DELETE ON receipt_checkpoints

@@ -55,6 +55,38 @@ func (s *metadataCheckpointStore) readTx(ctx context.Context,tx *sql.Tx)(metadat
 	return head,nil
 }
 
+func lockMetadataCheckpointScope(ctx context.Context,tx *sql.Tx,tenant,issuer string,exclusive bool) error {
+	if tx==nil || !nameRe.MatchString(tenant) || !nameRe.MatchString(issuer) { return ErrAuthorityRejected }
+	fn:="pg_advisory_xact_lock_shared"
+	if exclusive { fn="pg_advisory_xact_lock" }
+	query:="SELECT pg_catalog."+fn+"(pg_catalog.hashtextextended(pg_catalog.json_build_array($1::text,$2::text)::text,0))"
+	if _,err:=tx.ExecContext(ctx,query,tenant,issuer);err!=nil { return storeUnavailable("lock checkpoint scope",err) }
+	return nil
+}
+
+// acquireFence holds a shared transaction-level lock on the independently
+// provisioned Checkpoint database until the caller commits/rolls back tx.
+// Every checkpoint INSERT takes the matching exclusive lock, including
+// direct SQL writes through the publisher LOGIN.
+func (s *metadataCheckpointStore) acquireFence(ctx context.Context,history *metadataTrustHistoryStore)(*sql.Tx,*metadataReceiptAuthority,metadataTrustAnchor,error) {
+	var empty metadataTrustAnchor
+	if s==nil || history==nil || s.binding.Database==history.binding.Database ||
+		s.tenant!=history.tenant || s.issuer!=history.issuer || s.genesis!=history.genesis {
+		return nil,nil,empty,ErrAuthorityRejected
+	}
+	tx,err:=s.begin(ctx,false)
+	if err!=nil { return nil,nil,empty,err }
+	fail:=func(err error)(*sql.Tx,*metadataReceiptAuthority,metadataTrustAnchor,error){ tx.Rollback();return nil,nil,empty,err }
+	if err:=lockMetadataCheckpointScope(ctx,tx,s.tenant,s.issuer,false);err!=nil { return fail(err) }
+	head,err:=s.readTx(ctx,tx)
+	if err!=nil { return fail(err) }
+	if head==empty { return fail(ErrAuthorityRejected) }
+	authority,historyHead,err:=history.load(ctx,head)
+	if err!=nil { return fail(err) }
+	if historyHead!=head { return fail(ErrAuthorityRejected) }
+	return tx,authority,head,nil
+}
+
 func (s *metadataCheckpointStore) current(ctx context.Context)(metadataTrustAnchor,error) {
 	var empty metadataTrustAnchor
 	tx,err:=s.begin(ctx,false)
@@ -82,15 +114,17 @@ func (s *metadataCheckpointStore) confirm(ctx context.Context,history *metadataT
 		minimum=s.genesis
 		if proposed!=minimum { return ErrAuthorityRejected }
 	}
-	_,head,err:=history.load(ctx,minimum)
-	if err!=nil { return err }
-	if head!=proposed { return ErrAuthorityRejected }
 	tx,err:=s.begin(ctx,true)
 	if err!=nil { return err }
 	defer tx.Rollback()
+	// Serialize all confirmed head changes against in-flight receipt delivery.
+	if err:=lockMetadataCheckpointScope(ctx,tx,s.tenant,s.issuer,true);err!=nil { return err }
 	current,err:=s.readTx(ctx,tx)
 	if err!=nil { return err }
 	if current!=expected { return ErrAuthorityRejected }
+	_,head,err:=history.load(ctx,minimum)
+	if err!=nil { return err }
+	if head!=proposed { return ErrAuthorityRejected }
 	result,err:=tx.ExecContext(ctx,"INSERT INTO "+s.schema+".receipt_checkpoints (tenant_id,issuer,revision,digest,previous_digest) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id,issuer,revision) DO NOTHING",s.tenant,s.issuer,int64(proposed.Revision),proposed.SHA256,expected.SHA256)
 	if err!=nil { return storeUnavailable("append external checkpoint",err) }
 	n,err:=result.RowsAffected()
@@ -99,24 +133,15 @@ func (s *metadataCheckpointStore) confirm(ctx context.Context,history *metadataT
 	return nil
 }
 
-// An exact checkpoint match is mandatory; do not accept an unconfirmed
-// newer history even if its hashes and state transitions are internally valid.
-// The second checkpoint read detects observed concurrent changes only; this
-// is not an atomic cross-database signing/authorization fence.
+// recover holds a shared checkpoint lock while it reads the immutable
+// checkpoint and validates the complete trust history. Confirmations take
+// the matching exclusive lock, so a confirmed revocation is ordered before
+// or after this recovery rather than racing a pair of sampled reads.
 func (s *metadataCheckpointStore) recover(ctx context.Context,history *metadataTrustHistoryStore)(*metadataReceiptAuthority,metadataTrustAnchor,error) {
 	var empty metadataTrustAnchor
-	if s==nil || history==nil || s.binding.Database==history.binding.Database ||
-		s.tenant!=history.tenant || s.issuer!=history.issuer || s.genesis!=history.genesis {
-		return nil,empty,ErrAuthorityRejected
-	}
-	first,err:=s.current(ctx)
+	tx,a,head,err:=s.acquireFence(ctx,history)
 	if err!=nil { return nil,empty,err }
-	a,head,err:=history.load(ctx,first)
-	if err!=nil { return nil,empty,err }
-	if head!=first { return nil,empty,ErrAuthorityRejected }
-	last,err:=s.current(ctx)
-	if err!=nil { return nil,empty,err }
-	if last!=first { return nil,empty,ErrAuthorityRejected }
+	if err:=tx.Commit();err!=nil { return nil,empty,storeUnavailable("release checkpoint recovery fence",err) }
 	return a,head,nil
 }
 
