@@ -319,3 +319,20 @@ reader LOGIN, attempts a raw publisher INSERT (without calling the store API),
 observes the publisher waiting in pg_locks, releases the reader transaction,
 and confirms the trigger resumes the insert. The test rolls the raw INSERT
 back, proving serialization without changing the checkpoint chain.
+
+## Independent Checkpoint V1 installation
+
+The independent Checkpoint database now has an embedded, checksummed V1 SQL
+migration, distinct from Decision V1-V6. The private installer requires an
+explicit existing schema and distinct deployment database name pins, acquires
+a transaction-level installation lock, refuses to adopt nonempty unversioned
+schemas, and checks the exact installed migration history and live catalog
+before commit. Re-entry is verification, not repair. The read-only attestor
+requires SELECT only on checkpoint_schema_migrations and catalog visibility;
+runtime publisher and reader LOGINs receive no history grant. The real
+receipt integration fixture uses the installer instead of loose SQL. The
+old unversioned fixture is not an approved upgrade source. A future migration
+must explicitly register a new version and a validated upgrade; there is no
+V1-to-V2 upgrade or automatic legacy adoption in this change. Database name
+pins are not physical infrastructure identity. No production CLI or HTTP
+route enabled.

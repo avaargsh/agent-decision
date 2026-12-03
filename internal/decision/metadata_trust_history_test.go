@@ -152,14 +152,10 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	defer checkAdmin.Close()
 	checkExec:=func(q string){t.Helper();if _,err:=checkAdmin.ExecContext(ctx,q);err!=nil { t.Fatal(err) }}
 	checkExec("CREATE SCHEMA "+checkSchema)
-	source,err:=os.ReadFile("testdata/receipt_checkpoint_install_candidate.sql")
-	if err!=nil { t.Fatal(err) }
-	checkTx,err:=checkAdmin.BeginTx(ctx,nil)
-	if err!=nil { t.Fatal(err) }
-	defer checkTx.Rollback()
-	if _,err:=checkTx.ExecContext(ctx,"SET LOCAL search_path TO anchor, pg_catalog, pg_temp");err!=nil { t.Fatal(err) }
-	if _,err:=checkTx.ExecContext(ctx,string(source));err!=nil { t.Fatal(err) }
-	if err:=checkTx.Commit();err!=nil { t.Fatal(err) }
+	var decisionDatabase string
+	if err:=db.QueryRowContext(ctx,"SELECT current_database()").Scan(&decisionDatabase);err!=nil { t.Fatal(err) }
+	if err:=migrateMetadataCheckpointV1(ctx,checkAdmin,checkSchema,checkDBName,decisionDatabase);err!=nil { t.Fatal(err) }
+	if err:=verifyInstalledMetadataCheckpointV1(ctx,checkAdmin,checkSchema,checkDBName,decisionDatabase);err!=nil { t.Fatal(err) }
 	for _,role:=range []string{checkPub,checkRead} {
 		checkExec("CREATE ROLE "+role+" LOGIN PASSWORD 'ephemeral_"+role+"'")
 		checkExec("GRANT USAGE ON SCHEMA anchor TO "+role)

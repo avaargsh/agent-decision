@@ -73,6 +73,12 @@ jobs:
           go test -race -count=1 -v -run '^TestMetadataMigrationV5FreshInstallAndLegacyUpgrade$' ./internal/decision | tee "$RUNNER_TEMP/metadata-v5-upgrade.log"
           grep -Fq -- '--- PASS: TestMetadataMigrationV5FreshInstallAndLegacyUpgrade/fresh ' "$RUNNER_TEMP/metadata-v5-upgrade.log"
           grep -Fq -- '--- PASS: TestMetadataMigrationV5FreshInstallAndLegacyUpgrade/upgrade ' "$RUNNER_TEMP/metadata-v5-upgrade.log"
+      - name: Verify independent Checkpoint V1 migration and restricted attestation
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataCheckpointMigrationV1$' ./internal/decision | tee "$RUNNER_TEMP/checkpoint-v1.log"
+          grep -Fq -- '--- PASS: TestMetadataCheckpointMigrationV1 ' "$RUNNER_TEMP/checkpoint-v1.log"
       - name: Verify Metadata Receipt durable trust history candidate
         run: |
           set -euo pipefail
