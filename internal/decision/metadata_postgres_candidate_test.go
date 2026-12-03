@@ -148,6 +148,14 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	issuer := "decision-metadata-test"
+	trust, err := newMetadataReceiptTrust(r.TenantID, issuer, []metadataReceiptKey{{pub, metadataReceiptActive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := newMetadataReceiptSigner(trust, private)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Inject a deferred database error, not a mock commit failure. The row
 	// is visible to its own transaction before COMMIT but must roll back.
@@ -156,7 +164,7 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if got, created, err := store.saveOrGetMetadataCandidate(ctx, resolver, expected, now); !errors.Is(err, ErrStoreUnavailable) || !strings.Contains(err.Error(), "commit metadata candidate") || !strings.Contains(err.Error(), "injected metadata commit failure") || created || got != (metadataRecordCandidate{}) {
 		t.Fatalf("commit failure leaked record or unexpected failure: %v", err)
 	}
-	if wire, created, err := store.commitMetadataReceipt(ctx, resolver, expected, now, issuer, private); !errors.Is(err, ErrStoreUnavailable) || created || wire != nil {
+	if wire, created, err := signer.commit(ctx, store, resolver, expected, now); !errors.Is(err, ErrStoreUnavailable) || created || wire != nil {
 		t.Fatalf("failed COMMIT released receipt: %v", err)
 	}
 	var count int
@@ -223,18 +231,18 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 
 	// Receipt is signed only after successful persistence, and replay of the
 	// same stored record is deterministic for the same pinned issuer/key.
-	wire, created, err := store.commitMetadataReceipt(ctx, resolver, expected, now.Add(time.Second), issuer, private)
+	wire, created, err := signer.commit(ctx, store, resolver, expected, now.Add(time.Second))
 	if err != nil || created || len(wire) == 0 {
 		t.Fatalf("receipt on committed replay: %v", err)
 	}
 	if err := verifyMetadataCommitReceipt(wire, pub, issuer, resolver, expected, first); err != nil {
 		t.Fatalf("verify committed receipt: %v", err)
 	}
-	again, created, err := store.commitMetadataReceipt(ctx, resolver, expected, now.Add(2*time.Second), issuer, private)
+	again, created, err := signer.commit(ctx, store, resolver, expected, now.Add(2*time.Second))
 	if err != nil || created || !bytes.Equal(again, wire) {
 		t.Fatalf("receipt replay was not deterministic: %v", err)
 	}
-	if got, created, err := store.commitMetadataReceipt(ctx, resolver, changed, now, issuer, private); !errors.Is(err, ErrConflict) || created || got != nil {
+	if got, created, err := signer.commit(ctx, store, resolver, changed, now); !errors.Is(err, ErrConflict) || created || got != nil {
 		t.Fatalf("conflicting observation released receipt: %v", err)
 	}
 	if err := verifyMetadataCommitReceipt(wire, pub, "other-issuer", resolver, expected, first); err == nil {
@@ -270,6 +278,65 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 		if err := verifyMetadataCommitReceipt(invalid, pub, issuer, resolver, expected, first); err == nil {
 			t.Fatal("invalid receipt accepted")
 		}
+	}
+
+	// Rotate to a new active signer. Historical keys are verify-only until
+	// explicitly revoked; record identity remains unchanged by key rotation.
+	nextPub, nextPrivate, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := newMetadataReceiptTrust(r.TenantID, issuer, []metadataReceiptKey{{pub, metadataReceiptVerifyOnly}, {nextPub, metadataReceiptActive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rotated.verify(wire, resolver, expected, first); err != nil {
+		t.Fatalf("retained receipt rejected after rotation: %v", err)
+	}
+	if _, err := newMetadataReceiptSigner(rotated, private); !errors.Is(err, ErrAuthorityRejected) {
+		t.Fatal("verify-only key allowed to sign")
+	}
+	nextSigner, err := newMetadataReceiptSigner(rotated, nextPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inputs are defensive copies, not mutable aliases to trusted key state.
+	nextPrivate[0] ^= 1
+	nextPub[0] ^= 1
+	rotatedWire, created, err := nextSigner.commit(ctx, store, resolver, expected, now.Add(3*time.Second))
+	if err != nil || created || bytes.Equal(rotatedWire, wire) {
+		t.Fatalf("rotation did not re-sign original committed record: %v", err)
+	}
+	if err := rotated.verify(rotatedWire, resolver, expected, first); err != nil {
+		t.Fatalf("rotated receipt rejected: %v", err)
+	}
+	if err := trust.verify(rotatedWire, resolver, expected, first); !errors.Is(err, ErrAuthorityRejected) {
+		t.Fatal("unknown key accepted by old snapshot")
+	}
+	nextPub[0] ^= 1
+	revoked, err := newMetadataReceiptTrust(r.TenantID, issuer, []metadataReceiptKey{{pub, metadataReceiptRevoked}, {nextPub, metadataReceiptActive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := revoked.verify(wire, resolver, expected, first); !errors.Is(err, ErrAuthorityRejected) {
+		t.Fatal("revoked key accepted")
+	}
+	if err := revoked.verify(rotatedWire, resolver, expected, first); err != nil {
+		t.Fatalf("active receipt rejected by revoked-key snapshot: %v", err)
+	}
+	wrongTenant, err := newMetadataReceiptTrust("other-tenant", issuer, []metadataReceiptKey{{pub, metadataReceiptActive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrongTenant.verify(wire, resolver, expected, first); !errors.Is(err, ErrAuthorityRejected) {
+		t.Fatal("cross-tenant receipt accepted")
+	}
+	foreignSigner, err := newMetadataReceiptSigner(wrongTenant, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, created, err := foreignSigner.commit(ctx, store, resolver, expected, now); !errors.Is(err, ErrAuthorityRejected) || created || got != nil {
+		t.Fatalf("foreign signer released receipt: %v", err)
 	}
 	// Prove BYTEA is precisely the first committed canonical envelope.
 	want, err := json.Marshal(first)

@@ -1,7 +1,6 @@
 package decision
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -45,9 +44,8 @@ func metadataReceiptBody(issuer string, key ed25519.PublicKey, record metadataRe
 // client record), verifies actual stored bytes and waits for successful
 // COMMIT before signing. A signing/transport failure after commit may be
 // retried with fresh authority resolution. No wire is returned on DB error.
-func (s *PostgresStore) commitMetadataReceipt(ctx context.Context, resolver *metadataCandidateResolver, expected metadataResolvedCandidate, now time.Time, issuer string, key ed25519.PrivateKey) ([]byte, bool, error) {
-	if !nameRe.MatchString(issuer) || len(key) != ed25519.PrivateKeySize ||
-		!bytes.Equal(key, ed25519.NewKeyFromSeed(key.Seed())) {
+func (signer *metadataReceiptSigner) commit(ctx context.Context, s *PostgresStore, resolver *metadataCandidateResolver, expected metadataResolvedCandidate, now time.Time) ([]byte, bool, error) {
+	if signer == nil || ctx == nil || signer.trust == nil || expected.Runtime.TenantID != signer.trust.tenant || len(signer.key) != ed25519.PrivateKeySize {
 		return nil, false, ErrAuthorityRejected
 	}
 	record, created, err := s.saveOrGetMetadataCandidate(ctx, resolver, expected, now)
@@ -57,13 +55,13 @@ func (s *PostgresStore) commitMetadataReceipt(ctx context.Context, resolver *met
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	body := metadataReceiptBody(issuer, key.Public().(ed25519.PublicKey), record)
+	body := metadataReceiptBody(signer.trust.issuer, signer.key.Public().(ed25519.PublicKey), record)
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, false, ErrAuthorityRejected
 	}
 	wire, err := json.Marshal(metadataCommitReceipt{
-		Body: body, Signature: ed25519.Sign(key, append([]byte(metadataCommitReceiptDomain), payload...)),
+		Body: body, Signature: ed25519.Sign(signer.key, append([]byte(metadataCommitReceiptDomain), payload...)),
 	})
 	if err != nil || len(wire) > maxMetadataCommitReceiptBytes {
 		return nil, false, ErrAuthorityRejected

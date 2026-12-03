@@ -129,3 +129,19 @@ signature and noncanonical/unknown fields. This is a historical attestation,
 not live authorization. Key custody/rotation, revocation, fresh authority
 resolution at service boundary, independent consumer verification and
 EngageGuard Permit/PEP are still required. No route or release is enabled.
+
+## Pinned receipt signer and immutable trust snapshot
+
+Replace raw per-call issuer/key arguments with a private constructed signer.
+The deployment snapshot pins one tenant, issuer, one active signing key, and
+up to 16 unique active/verify-only/revoked public keys. Copy input key bytes,
+reject inconsistent private keys, and accept verification only for active or
+verify-only allowlisted keys. Rotation re-signs the same committed record
+with the new active key; prior receipts verify only while explicitly retained.
+A revoked or unknown key and mismatched tenant fail closed. Real PostgreSQL
+fixture exercises rotation, deterministic replay, no new record, defensive
+copies and cross-tenant denial; unit cases cover malformed configuration.
+This is a static snapshot model, not a live key registry, monotonic epoch or
+production KMS, and cannot revoke already-issued receipts at a stale consumer.
+No runtime caller may supply the signer configuration or key. Service wiring,
+consumer interoperability and revocation propagation remain mandatory.
