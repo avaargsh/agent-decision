@@ -1,4 +1,4 @@
--- Disposable PostgreSQL candidate only; not a registered migration.
+-- Version 6: explicit opt-in receipt trust history and restricted LOGIN mapping.
 CREATE TABLE metadata_receipt_trust_history (
     tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
     issuer TEXT NOT NULL CHECK (issuer <> ''),

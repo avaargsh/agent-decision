@@ -536,6 +536,34 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if err := verifyInstalledMetadataCatalogV5(ctx, admin, schema); err != nil {
 		t.Fatal(err)
 	}
+
+	// Upgrade a populated V5 ledger. The stored signed-record bytes and all
+	// existing migration rows survive; old runtime role boundaries stay disjoint.
+	var priorHistory, afterHistory []byte
+	historyQuery := "SELECT jsonb_agg(to_jsonb(m) ORDER BY version)::text FROM "+schema+".schema_migrations m WHERE version<=5"
+	if err := admin.QueryRowContext(ctx, historyQuery).Scan(&priorHistory); err != nil { t.Fatal(err) }
+	if err := migrateMetadataSchemaV6(ctx, admin, schema); err != nil { t.Fatal(err) }
+	if err := verifyInstalledMetadataCatalogV6(ctx, admin, schema); err != nil { t.Fatal(err) }
+	if err := admin.QueryRowContext(ctx, historyQuery).Scan(&afterHistory); err != nil || !bytes.Equal(priorHistory,afterHistory) {
+		t.Fatalf("V6 changed V1-V5 history: %v",err)
+	}
+	if err := admin.QueryRowContext(ctx, "SELECT payload FROM "+table).Scan(&persisted); err != nil || !bytes.Equal(persisted,want) {
+		t.Fatalf("V6 changed committed metadata record: %v",err)
+	}
+	replay, created, err := store.saveOrGetMetadataCandidate(ctx,resolver,expected,now.Add(time.Minute))
+	if err != nil || created || replay != first { t.Fatalf("V6 metadata replay: %v",err) }
+	for _, audit := range []func() error{auditA,auditB,auditD} {
+		if err := audit(); err != nil { t.Fatalf("V6 changed old runtime ACL boundary: %v",err) }
+	}
+	trustTable := schema+".metadata_receipt_trust_history"
+	exec("GRANT SELECT ON "+trustTable+" TO "+roleA)
+	if err := auditA(); !errors.Is(err,ErrCatalogDrift) { t.Fatal("application trust grant accepted") }
+	exec("REVOKE SELECT ON "+trustTable+" FROM "+roleA)
+	exec("GRANT SELECT ON "+trustTable+" TO "+dispatcher)
+	if err := auditD(); !errors.Is(err,ErrCatalogDrift) { t.Fatal("dispatcher trust grant accepted") }
+	exec("REVOKE SELECT ON "+trustTable+" FROM "+dispatcher)
+	if err := auditA(); err != nil { t.Fatal(err) }
+	if err := auditD(); err != nil { t.Fatal(err) }
 	// Legacy outbox must remain untouched by metadata transactions.
 	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+schema+".outbox_events").Scan(&count); err != nil || count != 0 {
 		t.Fatalf("legacy outbox modified: %d %v", count, err)

@@ -19,15 +19,23 @@ import (
 // catalog after the check. Do not use as a substitute for restricted roles,
 // authenticated provenance or continuous audit.
 func VerifyInstalledCatalogInSchema(ctx context.Context, db *sql.DB, schema string) error {
-	return verifyInstalledDecisionCatalog(ctx, db, schema, false)
+	return verifyInstalledDecisionCatalog(ctx, db, schema, 4)
 }
 
 // Private read-only companion for the explicitly selected V5 migration.
 func verifyInstalledMetadataCatalogV5(ctx context.Context, db *sql.DB, schema string) error {
-	return verifyInstalledDecisionCatalog(ctx, db, schema, true)
+	return verifyInstalledDecisionCatalog(ctx, db, schema, 5)
 }
 
-func verifyInstalledDecisionCatalog(ctx context.Context, db *sql.DB, schema string, metadataV5 bool) error {
+// Private read-only companion for explicitly selected V6.
+func verifyInstalledMetadataCatalogV6(ctx context.Context, db *sql.DB, schema string) error {
+	return verifyInstalledDecisionCatalog(ctx, db, schema, 6)
+}
+
+func verifyInstalledDecisionCatalog(ctx context.Context, db *sql.DB, schema string, targetVersion int) error {
+	if targetVersion < 4 || targetVersion > 6 {
+		return ErrCatalogDrift
+	}
 	if db == nil {
 		return ErrStoreUnavailable
 	}
@@ -60,8 +68,11 @@ func verifyInstalledDecisionCatalog(ctx context.Context, db *sql.DB, schema stri
 		"0003_append_only_truncate_guards.sql",
 		"0004_tenant_row_level_security.sql",
 	}
-	if metadataV5 {
+	if targetVersion >= 5 {
 		approved = append(approved, "0005_metadata_decision_records.sql")
+	}
+	if targetVersion >= 6 {
+		approved = append(approved, "0006_metadata_receipt_trust_history.sql")
 	}
 	expectedDigests := make([]string, len(approved))
 	for i, name := range approved {
@@ -106,8 +117,13 @@ func verifyInstalledDecisionCatalog(ctx context.Context, db *sql.DB, schema stri
 	if err := verifyDecisionCatalogReadOnly(ctx, tx); err != nil {
 		return err
 	}
-	if metadataV5 {
+	if targetVersion >= 5 {
 		if err := verifyMetadataCandidateCatalogShape(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if targetVersion >= 6 {
+		if err := verifyMetadataTrustCatalog(ctx, tx); err != nil {
 			return err
 		}
 	}

@@ -35,14 +35,12 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 		}
 	}()
 	if err:=migrateMetadataSchemaV5(ctx,db,schema);err!=nil { t.Fatal(err) }
-	source,err:=os.ReadFile("testdata/metadata_receipt_trust_history_candidate.sql")
-	if err!=nil { t.Fatal(err) }
-	tx,err:=db.BeginTx(ctx,nil)
-	if err!=nil { t.Fatal(err) }
-	defer tx.Rollback()
-	if _,err:=tx.ExecContext(ctx,"SET LOCAL search_path TO "+schema+", pg_catalog, pg_temp");err!=nil { t.Fatal(err) }
-	if _,err:=tx.ExecContext(ctx,string(source));err!=nil { t.Fatal(err) }
-	if err:=tx.Commit();err!=nil { t.Fatal(err) }
+	if err:=verifyInstalledMetadataCatalogV6(ctx,db,schema);!errors.Is(err,ErrCatalogDrift) { t.Fatal("V6 attestor accepted V5") }
+	if err:=migrateMetadataSchemaV6(ctx,db,schema);err!=nil { t.Fatal(err) }
+	if err:=migrateMetadataSchemaV6(ctx,db,schema);err!=nil { t.Fatalf("V6 re-entry: %v",err) }
+	if err:=verifyInstalledMetadataCatalogV6(ctx,db,schema);err!=nil { t.Fatal(err) }
+	if err:=verifyInstalledMetadataCatalogV5(ctx,db,schema);!errors.Is(err,ErrCatalogDrift) { t.Fatal("V5 attestor accepted V6") }
+	if err:=migrateMetadataSchemaV5(ctx,db,schema);err==nil { t.Fatal("V5 migrator accepted V6") }
 	exec:=func(q string,args ...any) { t.Helper();if _,err:=db.ExecContext(ctx,q,args...);err!=nil { t.Fatal(err) } }
 	for _,item:=range []struct{role,tenant,issuer,kind string}{
 		{pubRole,"tenant-a","decision","publisher"},

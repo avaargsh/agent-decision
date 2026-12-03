@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Unregistered V6 candidate. Require the caller to pin search_path to the
+// Private V6 catalog contract. Require the caller to pin search_path to the
 // reviewed schema. Expressions are reviewed PostgreSQL 16 deparser values;
 // no learning expected values from the live database under inspection.
 func verifyMetadataTrustCatalog(ctx context.Context, tx *sql.Tx) error {

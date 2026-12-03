@@ -217,3 +217,17 @@ column grants, views, sequences, PUBLIC SECURITY DEFINER EXECUTE, external
 relation rights and external schema CREATE. Exact-head execution remains
 required. V6 is still not registered; external checkpoint custody and
 cross-process signer fencing remain separate gates.
+
+## Registered V6 opt-in (unpublished)
+
+Move the reviewed trust history DDL into 0006 embedded migrations. Explicit
+private V6 entrypoints reuse the transaction/advisory lock, contiguous
+checksummed history and V4/V5/V6 catalog checks. Legacy V4/V5 entrypoints
+still reject future migration versions; no service or CLI automatically
+upgrades. Mandatory real PostgreSQL tests cover fresh V6, restricted
+history-only attestor, V6 checksum and trigger drift, actual V5-to-V6
+upgrade, byte-preserved committed metadata and V1–V5 history, idempotent
+replay, and reciprocal runtime/trust role isolation. Trust LOGIN transactions
+still require separate role proof and do not themselves read migration
+history; deployment must run the independent V6 catalog gate. No production
+upgrade, external checkpoint custody or cross-instance issuance fence.
