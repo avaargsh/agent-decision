@@ -73,6 +73,12 @@ jobs:
           go test -race -count=1 -v -run '^TestMetadataMigrationV5FreshInstallAndLegacyUpgrade$' ./internal/decision | tee "$RUNNER_TEMP/metadata-v5-upgrade.log"
           grep -Fq -- '--- PASS: TestMetadataMigrationV5FreshInstallAndLegacyUpgrade/fresh ' "$RUNNER_TEMP/metadata-v5-upgrade.log"
           grep -Fq -- '--- PASS: TestMetadataMigrationV5FreshInstallAndLegacyUpgrade/upgrade ' "$RUNNER_TEMP/metadata-v5-upgrade.log"
+      - name: Verify Metadata Receipt durable trust history candidate
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataTrustHistoryPostgresCandidate$' ./internal/decision | tee "$RUNNER_TEMP/metadata-trust-history.log"
+          grep -Fq -- '--- PASS: TestMetadataTrustHistoryPostgresCandidate ' "$RUNNER_TEMP/metadata-trust-history.log"
       # The Outbox catalog-restoration regression was historically intermittent.
       # Repeat this PostgreSQL 16 integration scenario in CI; production code does not retry attestation.
       - name: Repeat PostgreSQL Outbox catalog restoration regression

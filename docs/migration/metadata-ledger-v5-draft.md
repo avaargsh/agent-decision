@@ -161,3 +161,18 @@ reactivation, rotation, and revoked receipt rejection through the authority.
 This is process-local only: a restart can load an old snapshot without a
 trusted durable anchor, and other processes can remain stale. No assertion
 about network delivery after revocation, production key custody or Permit.
+
+## Durable trust history candidate (not registered)
+
+Add canonical sorted public-key snapshots, domain-separated SHA-256 chain,
+externally pinned genesis and minimum checkpoint, and append-only PostgreSQL
+history with unique tenant/issuer/revision. Load reconstructs all bounded
+revisions through the existing monotonic state machine; exact CAS uses a
+unique revision insert across independent connections. Test covers duplicate
+genesis, concurrent winners, stale CAS, restart, irreversible revocation,
+mutation guards, checkpoint rollback and payload substitution. Private keys
+are never persisted. Limits: 256 revisions and 16 retained keys; fail closed.
+The SQL is testdata only, with owner fixture credentials. No registered V6,
+role/catalog proof, externally durable checkpoint custody, production signer
+fencing, or cross-instance live refresh yet. A stale external pin cannot
+detect rollback of newer unpinned history or privileged chain replacement.
