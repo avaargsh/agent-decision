@@ -62,3 +62,14 @@ a trigger, add a column/policy, and grant PUBLIC access; restoration must
 pass. CHECK and policy expression equivalence, handler body, runtime ACLs
 and registered V5 history remain separate mandatory gates. Do not treat
 structural proof as full attestation or enable a production writer.
+
+## Exact CHECK and mutation handler proof
+
+Candidate catalog proof pins all eight reviewed PostgreSQL 16 CHECK
+expressions and the V1 immutable trigger handler body and attributes.
+The actual database test changes a CHECK to true under the same name and
+replaces the trigger function without changing its OID; both must fail
+and restoration must pass. The dedicated verbose PostgreSQL workflow step
+requires an explicit PASS marker, not an environment-dependent test skip.
+Exact deparser output must still be validated on the current head; RLS
+predicate equivalence, effective ACLs and migration registration remain HOLD.

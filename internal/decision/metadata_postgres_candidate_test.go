@@ -302,6 +302,29 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 			t.Fatalf("catalog shape rejected restored schema: %v", err)
 		}
 	}
+
+	// Same-name constraints and same-OID handlers survive the structural
+	// checks; the exact reviewed expression/source must independently reject.
+	constraint := "metadata_decision_records_plan_hash_check"
+	exec("ALTER TABLE " + table + " DROP CONSTRAINT " + constraint)
+	exec("ALTER TABLE " + table + " ADD CONSTRAINT " + constraint + " CHECK (true)")
+	if err := checkShape(); !errors.Is(err, ErrCatalogDrift) {
+		t.Fatalf("same-name weakened CHECK accepted: %v", err)
+	}
+	exec("ALTER TABLE " + table + " DROP CONSTRAINT " + constraint)
+	exec("ALTER TABLE " + table + " ADD CONSTRAINT " + constraint + " CHECK (plan_hash ~ '^[a-f0-9]{64}$')")
+	if err := checkShape(); err != nil {
+		t.Fatalf("restored CHECK rejected: %v", err)
+	}
+	handler := schema + ".reject_decision_record_mutation()"
+	exec("CREATE OR REPLACE FUNCTION " + handler + " RETURNS trigger LANGUAGE plpgsql AS $metadata_handler$ BEGIN RETURN NEW; END; $metadata_handler$")
+	if err := checkShape(); !errors.Is(err, ErrCatalogDrift) {
+		t.Fatalf("same-OID weakened handler accepted: %v", err)
+	}
+	exec("CREATE OR REPLACE FUNCTION " + handler + " RETURNS trigger LANGUAGE plpgsql AS $metadata_handler$\nBEGIN\n    RAISE EXCEPTION 'decision_records are append-only';\nEND;\n$metadata_handler$")
+	if err := checkShape(); err != nil {
+		t.Fatalf("restored handler rejected: %v", err)
+	}
 	// Legacy outbox must remain untouched by metadata transactions.
 	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+schema+".outbox_events").Scan(&count); err != nil || count != 0 {
 		t.Fatalf("legacy outbox modified: %d %v", count, err)

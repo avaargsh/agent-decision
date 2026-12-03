@@ -4,13 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // verifyMetadataCandidateCatalogShape is an unpublished V5 building block.
 // The caller must pin search_path to the reviewed schema. This checks
-// structural invariants only: exact CHECK/policy expressions, trigger
-// handler body, migration history and effective runtime ACLs still require
-// independent attestation. Do not use this as a production readiness gate.
+// structural invariants plus exact CHECK expressions and mutation handler.
+// Policy expression equivalence, migration history and effective runtime ACLs
+// still require independent attestation. Do not use as a readiness gate.
 func verifyMetadataCandidateCatalogShape(ctx context.Context, tx *sql.Tx) error {
 	var ok bool
 	err := tx.QueryRowContext(ctx, `
@@ -78,6 +79,57 @@ func verifyMetadataCandidateCatalogShape(ctx context.Context, tx *sql.Tx) error 
 	`).Scan(&ok)
 	if err != nil || !ok {
 		return fmt.Errorf("%w: metadata candidate catalog shape: %v", ErrCatalogDrift, err)
+	}
+	return verifyMetadataCandidateChecks(ctx, tx)
+}
+
+// Pin reviewed expressions, not values learned from the installed catalog.
+// PostgreSQL 16 deparser changes require deliberate review; fail closed.
+func verifyMetadataCandidateChecks(ctx context.Context, tx *sql.Tx) error {
+	checks := []struct{ column, expression string }{
+		{"schema_version", "(schema_version = 'decision.metadata-record-candidate.v1'::text)"},
+		{"tenant_id", "(tenant_id <> ''::text)"},
+		{"invocation_id", "(invocation_id <> ''::text)"},
+		{"plan_hash", "(plan_hash ~ '^[a-f0-9]{64}$'::text)"},
+		{"observation_sha256", "(observation_sha256 ~ '^[a-f0-9]{64}$'::text)"},
+		{"record_sha256", "(record_sha256 ~ '^[a-f0-9]{64}$'::text)"},
+		{"created_at", "isfinite(created_at)"},
+		{"payload", "((octet_length(payload) >= 1) AND (octet_length(payload) <= 32768))"},
+	}
+	for _, check := range checks {
+		name := "metadata_decision_records_" + check.column + "_check"
+		var expression string
+		var valid bool
+		err := tx.QueryRowContext(ctx, `
+			SELECT pg_catalog.pg_get_expr(c.conbin,c.conrelid),
+			       c.contype = 'c' AND c.convalidated AND NOT c.connoinherit
+			FROM pg_catalog.pg_constraint c
+			WHERE c.conrelid = pg_catalog.to_regclass('metadata_decision_records')
+			  AND c.conname = $1
+		`, name).Scan(&expression, &valid)
+		if err != nil || !valid || expression != check.expression {
+			return fmt.Errorf("%w: metadata CHECK %s: installed %q: %v", ErrCatalogDrift, name, expression, err)
+		}
+	}
+	// CREATE OR REPLACE preserves the function OID. The reviewed V1 source
+	// and execution attributes must be verified independently of the trigger.
+	var source string
+	var valid bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT p.prosrc, p.pronargs = 0 AND p.prokind = 'f'
+		       AND p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql')
+		       AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+		       AND p.provolatile = 'v' AND NOT p.prosecdef AND p.proconfig IS NULL
+		       AND p.proowner = (SELECT relowner FROM pg_catalog.pg_class
+		                         WHERE oid = pg_catalog.to_regclass('schema_migrations'))
+		FROM pg_catalog.pg_proc p
+		WHERE p.oid = pg_catalog.to_regprocedure('reject_decision_record_mutation()')
+	`).Scan(&source, &valid)
+	const expected = `BEGIN
+    RAISE EXCEPTION 'decision_records are append-only';
+END;`
+	if err != nil || !valid || strings.TrimSpace(source) != expected {
+		return fmt.Errorf("%w: metadata mutation handler source/attributes: %v", ErrCatalogDrift, err)
 	}
 	return nil
 }
