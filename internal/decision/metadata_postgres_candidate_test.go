@@ -142,7 +142,7 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 
 	// Inject a deferred database error, not a mock commit failure. The row
 	// is visible to its own transaction before COMMIT but must roll back.
-	exec("CREATE FUNCTION " + schema + ".reject_metadata_commit_fixture() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN RAISE EXCEPTION 'injected metadata commit failure'; END; $")
+	exec("CREATE FUNCTION " + schema + ".reject_metadata_commit_fixture() RETURNS trigger LANGUAGE plpgsql AS $metadata_fixture$ BEGIN RAISE EXCEPTION 'injected metadata commit failure'; END; $metadata_fixture$")
 	exec("CREATE CONSTRAINT TRIGGER metadata_fail_commit AFTER INSERT ON " + table + " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".reject_metadata_commit_fixture()")
 	if got, created, err := store.saveOrGetMetadataCandidate(ctx, resolver, expected, now); !errors.Is(err, ErrStoreUnavailable) || !strings.Contains(err.Error(), "commit metadata candidate") || !strings.Contains(err.Error(), "injected metadata commit failure") || created || got != (metadataRecordCandidate{}) {
 		t.Fatalf("commit failure leaked record or unexpected failure: %v", err)
