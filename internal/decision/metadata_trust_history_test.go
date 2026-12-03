@@ -310,21 +310,23 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	// The publisher must be waiting for the signer's shared transaction fence.
 	var scopeLock int64
 	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.hashtextextended(pg_catalog.json_build_array($1::text,$2::text)::text,0)","tenant-a","decision").Scan(&scopeLock);err!=nil { t.Fatal(err) }
+	confirmCtx,stopConfirm:=context.WithTimeout(ctx,5*time.Second)
+	defer stopConfirm()
 	waitConfirm:=false
 	for !waitConfirm {
 		select {
 		case err:=<-confirmDone:
 			t.Fatalf("checkpoint confirmation escaped active signer fence: %v",err)
-		case <-waitCtx.Done():
-			t.Fatalf("publisher did not wait on shared signer fence: %v",waitCtx.Err())
+		case <-confirmCtx.Done():
+			t.Fatalf("publisher did not wait on shared signer fence: %v",confirmCtx.Err())
 		case <-ticker.C:
-			if err:=checkAdmin.QueryRowContext(waitCtx,`
+			if err:=checkAdmin.QueryRowContext(confirmCtx,`
 				SELECT EXISTS (
 				  SELECT 1 FROM pg_catalog.pg_locks l
 				  JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid
 				  WHERE l.locktype='advisory' AND NOT l.granted
 				    AND a.usename=$1 AND a.datname=$2
-				    AND l.classid::bigint=($3::bigint >> 32)
+				    AND l.classid::bigint=(($3::bigint >> 32) & 4294967295)
 				    AND l.objid::bigint=($3::bigint & 4294967295)
 				    AND l.objsubid=1
 				)`,checkPub,checkDBName,scopeLock).Scan(&waitConfirm);err!=nil { t.Fatal(err) }
