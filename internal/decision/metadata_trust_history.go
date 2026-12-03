@@ -7,21 +7,23 @@ import (
 )
 
 // Private, test-only persistence candidate. A production store requires
-// separately provisioned publisher/reader identities, installed catalog and
-// role attestation, and independently held genesis/checkpoint pins.
+// installed catalog and complete role attestation, and independently held
+// genesis/checkpoint pins. The current candidate checks restricted logins.
 // No database value is accepted as its own trust root.
 type metadataTrustHistoryStore struct {
 	db *sql.DB
 	schema,tenant,issuer string
 	genesis metadataTrustAnchor
+	binding runtimeLoginBinding
+	kind metadataTrustLoginKind
 }
 
-func newMetadataTrustHistoryStore(db *sql.DB,schema,tenant,issuer string,genesis metadataTrustAnchor)(*metadataTrustHistoryStore,error) {
+func newMetadataTrustHistoryStore(db *sql.DB,schema,tenant,issuer string,genesis metadataTrustAnchor,binding runtimeLoginBinding,kind metadataTrustLoginKind)(*metadataTrustHistoryStore,error) {
 	if db==nil || !validDecisionSchema(schema) || !nameRe.MatchString(tenant) || !nameRe.MatchString(issuer) ||
-		genesis.Revision!=1 || !digestRe.MatchString(genesis.SHA256) {
+		genesis.Revision!=1 || !digestRe.MatchString(genesis.SHA256) || binding.Database=="" || binding.RoleName=="" || binding.RoleOID==0 || (kind!=metadataTrustPublisher && kind!=metadataTrustReader) {
 		return nil,ErrAuthorityRejected
 	}
-	return &metadataTrustHistoryStore{db:db,schema:schema,tenant:tenant,issuer:issuer,genesis:genesis},nil
+	return &metadataTrustHistoryStore{db:db,schema:schema,tenant:tenant,issuer:issuer,genesis:genesis,binding:binding,kind:kind},nil
 }
 
 func (s *metadataTrustHistoryStore) table() string {
@@ -39,9 +41,11 @@ func (s *metadataTrustHistoryStore) initialize(ctx context.Context,trust *metada
 }
 
 func (s *metadataTrustHistoryStore) append(ctx context.Context,anchor metadataTrustAnchor,raw []byte) error {
+	if s==nil || s.kind!=metadataTrustPublisher { return ErrAuthorityRejected }
 	tx,err:=s.db.BeginTx(ctx,nil)
 	if err!=nil { return storeUnavailable("begin trust history append",err) }
 	defer tx.Rollback()
+	if err:=s.verifyTrustLoginTx(ctx,tx);err!=nil { return err }
 	result,err:=tx.ExecContext(ctx,"INSERT INTO "+s.table()+" (tenant_id,issuer,revision,snapshot_sha256,payload) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id,issuer,revision) DO NOTHING",s.tenant,s.issuer,int64(anchor.Revision),anchor.SHA256,raw)
 	if err!=nil { return storeUnavailable("append trust history",err) }
 	n,err:=result.RowsAffected()
@@ -59,7 +63,11 @@ func (s *metadataTrustHistoryStore) load(ctx context.Context,minimum metadataTru
 	if minimum.Revision==0 || !digestRe.MatchString(minimum.SHA256) {
 		return nil,empty,ErrAuthorityRejected
 	}
-	rows,err:=s.db.QueryContext(ctx,"SELECT revision,snapshot_sha256,payload FROM "+s.table()+" WHERE tenant_id=$1 AND issuer=$2 ORDER BY revision LIMIT 257",s.tenant,s.issuer)
+	tx,err:=s.db.BeginTx(ctx,&sql.TxOptions{ReadOnly:true})
+	if err!=nil { return nil,empty,storeUnavailable("begin trust history read",err) }
+	defer tx.Rollback()
+	if err:=s.verifyTrustLoginTx(ctx,tx);err!=nil { return nil,empty,err }
+	rows,err:=tx.QueryContext(ctx,"SELECT revision,snapshot_sha256,payload FROM "+s.table()+" WHERE tenant_id=$1 AND issuer=$2 ORDER BY revision LIMIT 257",s.tenant,s.issuer)
 	if err!=nil { return nil,empty,storeUnavailable("read trust history",err) }
 	defer rows.Close()
 	var a *metadataReceiptAuthority
@@ -88,6 +96,8 @@ func (s *metadataTrustHistoryStore) load(ctx context.Context,minimum metadataTru
 	}
 	if err:=rows.Err();err!=nil { return nil,empty,storeUnavailable("iterate trust history",err) }
 	if a==nil || !found { return nil,empty,ErrAuthorityRejected }
+	if err:=rows.Close();err!=nil { return nil,empty,storeUnavailable("close trust history",err) }
+	if err:=tx.Commit();err!=nil { return nil,empty,storeUnavailable("commit trust history read",err) }
 	return a,head,nil
 }
 
@@ -96,6 +106,7 @@ func (s *metadataTrustHistoryStore) load(ctx context.Context,minimum metadataTru
 // key. A losing writer must reload, never silently retry a stale proposal.
 func (s *metadataTrustHistoryStore) install(ctx context.Context,expected metadataTrustAnchor,trust *metadataReceiptTrust)(metadataTrustAnchor,error) {
 	var empty metadataTrustAnchor
+	if s==nil || s.kind!=metadataTrustPublisher { return empty,ErrAuthorityRejected }
 	a,head,err:=s.load(ctx,expected)
 	if err!=nil { return empty,err }
 	if head!=expected { return empty,ErrAuthorityRejected }

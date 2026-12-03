@@ -11,6 +11,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
@@ -21,12 +24,16 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	db,err:=sql.Open("pgx",dsn)
 	if err!=nil { t.Fatal(err) }
 	defer db.Close()
-	other,err:=sql.Open("pgx",dsn)
-	if err!=nil { t.Fatal(err) }
-	defer other.Close()
 	schema:="meta_trust_"+fmt.Sprint(time.Now().UnixNano())
 	if _,err:=db.ExecContext(ctx,"CREATE SCHEMA "+schema);err!=nil { t.Fatal(err) }
-	defer db.Exec("DROP SCHEMA "+schema+" CASCADE")
+	pubRole,readRole,foreignRole:=schema+"_p",schema+"_r",schema+"_f"
+	defer func(){
+		_,_=db.Exec("DROP SCHEMA "+schema+" CASCADE")
+		for _,role:=range []string{pubRole,readRole,foreignRole} {
+			_,_=db.Exec("DROP OWNED BY "+role)
+			_,_=db.Exec("DROP ROLE "+role)
+		}
+	}()
 	if err:=migrateMetadataSchemaV5(ctx,db,schema);err!=nil { t.Fatal(err) }
 	source,err:=os.ReadFile("testdata/metadata_receipt_trust_history_candidate.sql")
 	if err!=nil { t.Fatal(err) }
@@ -36,6 +43,38 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=tx.ExecContext(ctx,"SET LOCAL search_path TO "+schema+", pg_catalog, pg_temp");err!=nil { t.Fatal(err) }
 	if _,err:=tx.ExecContext(ctx,string(source));err!=nil { t.Fatal(err) }
 	if err:=tx.Commit();err!=nil { t.Fatal(err) }
+	exec:=func(q string,args ...any) { t.Helper();if _,err:=db.ExecContext(ctx,q,args...);err!=nil { t.Fatal(err) } }
+	for _,item:=range []struct{role,tenant,issuer,kind string}{
+		{pubRole,"tenant-a","decision","publisher"},
+		{readRole,"tenant-a","decision","reader"},
+		{foreignRole,"tenant-a","other-issuer","publisher"},
+	} {
+		exec("CREATE ROLE "+item.role+" LOGIN PASSWORD 'ephemeral_"+item.role+"'")
+		exec("GRANT USAGE ON SCHEMA "+schema+" TO "+item.role)
+		exec("GRANT SELECT ON "+schema+".metadata_receipt_trust_logins TO "+item.role)
+		exec("GRANT SELECT ON "+schema+".metadata_receipt_trust_history TO "+item.role)
+		if item.kind=="publisher" { exec("GRANT INSERT ON "+schema+".metadata_receipt_trust_history TO "+item.role) }
+		exec("INSERT INTO "+schema+".metadata_receipt_trust_logins(login_role,tenant_id,issuer,login_kind) VALUES ($1,$2,$3,$4)",item.role,item.tenant,item.issuer,item.kind)
+	}
+	open:=func(role string)(*sql.DB,runtimeLoginBinding){
+		t.Helper()
+		cfg,err:=pgx.ParseConfig(dsn)
+		if err!=nil { t.Fatal(err) }
+		cfg.User,cfg.Password=role,"ephemeral_"+role
+		cfg.RuntimeParams["search_path"]=schema+", pg_catalog, pg_temp"
+		pool:=stdlib.OpenDB(*cfg)
+		pin:=runtimeLoginBinding{RoleName:role}
+		if err:=db.QueryRowContext(ctx,"SELECT current_database(),oid FROM pg_catalog.pg_roles WHERE rolname=$1",role).Scan(&pin.Database,&pin.RoleOID);err!=nil { pool.Close();t.Fatal(err) }
+		return pool,pin
+	}
+	publisher,pin:=open(pubRole)
+	defer publisher.Close()
+	other,pin2:=open(pubRole)
+	defer other.Close()
+	reader,readerPin:=open(readRole)
+	defer reader.Close()
+	foreign,foreignPin:=open(foreignRole)
+	defer foreign.Close()
 	a,privateA,err:=ed25519.GenerateKey(nil)
 	if err!=nil { t.Fatal(err) }
 	b,privateB,err:=ed25519.GenerateKey(nil)
@@ -53,9 +92,9 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err!=nil { t.Fatal(err) }
 	raw2,anchor2,err:=encodeMetadataTrustSnapshot(initial,1,"")
 	if err!=nil || !bytes.Equal(raw,raw2) || genesis!=anchor2 { t.Fatal("non-deterministic genesis") }
-	s,err:=newMetadataTrustHistoryStore(db,schema,"tenant-a","decision",genesis)
+	s,err:=newMetadataTrustHistoryStore(publisher,schema,"tenant-a","decision",genesis,pin,metadataTrustPublisher)
 	if err!=nil { t.Fatal(err) }
-	s2,err:=newMetadataTrustHistoryStore(other,schema,"tenant-a","decision",genesis)
+	s2,err:=newMetadataTrustHistoryStore(other,schema,"tenant-a","decision",genesis,pin2,metadataTrustPublisher)
 	if err!=nil { t.Fatal(err) }
 	if _,_,err:=s.load(ctx,genesis);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("missing genesis accepted") }
 	if err:=s.initialize(ctx,initial);err!=nil { t.Fatal(err) }
@@ -81,7 +120,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=s.install(ctx,third,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revocation reversed") }
 	// A new store and connection reconstruct current state using an external
 	// minimum checkpoint. No cached in-process revision is reused.
-	reopened,err:=newMetadataTrustHistoryStore(other,schema,"tenant-a","decision",genesis)
+	reopened,err:=newMetadataTrustHistoryStore(reader,schema,"tenant-a","decision",genesis,readerPin,metadataTrustReader)
 	if err!=nil { t.Fatal(err) }
 	authority,head,err:=reopened.load(ctx,third)
 	if err!=nil || head!=third { t.Fatalf("restart recovery: %v",err) }
@@ -89,6 +128,23 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=authority.bindSigner(privateB);err!=nil { t.Fatal(err) }
 	if _,_,err:=reopened.load(ctx,metadataTrustAnchor{Revision:4,SHA256:third.SHA256});!errors.Is(err,ErrAuthorityRejected) { t.Fatal("missing minimum checkpoint accepted") }
 	table:=schema+".metadata_receipt_trust_history"
+	if _,err:=reopened.install(ctx,third,revoked);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("reader publish accepted") }
+	if err:=reopened.initialize(ctx,initial);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("reader genesis accepted") }
+	wrongScope,err:=newMetadataTrustHistoryStore(foreign,schema,"tenant-a","decision",genesis,foreignPin,metadataTrustPublisher)
+	if err!=nil { t.Fatal(err) }
+	if _,_,err:=wrongScope.load(ctx,genesis);!errors.Is(err,ErrCatalogDrift) { t.Fatal("wrong issuer LOGIN accepted") }
+	var count int
+	if err:=foreign.QueryRowContext(ctx,"SELECT count(*) FROM "+table).Scan(&count);err!=nil || count!=0 { t.Fatalf("cross-issuer history visible: %d %v",count,err) }
+	if _,err:=foreign.ExecContext(ctx,"INSERT INTO "+table+" (tenant_id,issuer,revision,snapshot_sha256,payload) VALUES ($1,$2,4,$3,$4)","tenant-a","decision",genesis.SHA256,raw);err==nil { t.Fatal("cross-issuer INSERT accepted") }
+	if _,err:=reader.ExecContext(ctx,"INSERT INTO "+table+" (tenant_id,issuer,revision,snapshot_sha256,payload) VALUES ($1,$2,4,$3,$4)","tenant-a","decision",genesis.SHA256,raw);err==nil { t.Fatal("reader raw INSERT accepted") }
+	exec("GRANT INSERT ON "+table+" TO "+readRole)
+	if _,_,err:=reopened.load(ctx,third);!errors.Is(err,ErrCatalogDrift) { t.Fatal("reader ACL drift accepted") }
+	if _,err:=reader.ExecContext(ctx,"INSERT INTO "+table+" (tenant_id,issuer,revision,snapshot_sha256,payload) VALUES ($1,$2,4,$3,$4)","tenant-a","decision",genesis.SHA256,raw);err==nil { t.Fatal("reader RLS bypass accepted") }
+	exec("REVOKE INSERT ON "+table+" FROM "+readRole)
+	exec("GRANT UPDATE (payload) ON "+table+" TO "+pubRole)
+	if _,_,err:=s.load(ctx,third);!errors.Is(err,ErrCatalogDrift) { t.Fatal("publisher column ACL drift accepted") }
+	exec("REVOKE UPDATE (payload) ON "+table+" FROM "+pubRole)
+	if _,_,err:=reopened.load(ctx,third);err!=nil { t.Fatalf("restored reader: %v",err) }
 	for _,q:=range []string{"UPDATE "+table+" SET payload=payload","DELETE FROM "+table,"TRUNCATE "+table} {
 		if _,err:=db.ExecContext(ctx,q);err==nil { t.Fatalf("history mutation accepted: %s",q) }
 	}

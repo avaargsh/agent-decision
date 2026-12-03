@@ -176,3 +176,18 @@ The SQL is testdata only, with owner fixture credentials. No registered V6,
 role/catalog proof, externally durable checkpoint custody, production signer
 fencing, or cross-instance live refresh yet. A stale external pin cannot
 detect rollback of newer unpinned history or privileged chain replacement.
+
+## Restricted trust history LOGIN candidate
+
+The test-only trust history now has a separate owner-managed LOGIN mapping
+and RLS policies scoped by authenticated SESSION_USER, tenant and issuer.
+A publisher may SELECT/INSERT history; a reader may only SELECT. Both can
+read only their own mapping. The store requires a pinned actual LOGIN and
+checks identity, mapping and effective per-column privileges on each read
+or append transaction. Raw SQL cross-issuer writes and reader writes are
+also denied by RLS (even if the reader is mistakenly granted INSERT).
+Two independently connected publisher pools exercise CAS; a distinct reader
+loads the checkpoint. Tests add ACL drift, cross-issuer denial and restoration.
+Owner credentials remain only for DDL and explicit corruption injection.
+This does not register V6, attest exact policy/constraint expressions or
+all other schema privileges, or provide durable external checkpoint custody.
