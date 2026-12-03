@@ -33,3 +33,15 @@ Before registering migration 0005:
 No receipt, Permit, production SQL or live DataHub capture is released by
 this slice. A separately verified commit receipt and revocation/PEP gates
 remain required.
+
+## Candidate transaction slice
+
+The SQL candidate is deliberately in internal/decision/testdata, not the
+registered migrations directory. The private saveOrGetMetadataCandidate
+method uses bound LOGIN transactions, verifies the actual stored row before
+commit, and returns no result if commit fails. The PostgreSQL test applies
+candidate DDL to a disposable V4 schema and exercises eight concurrent writers,
+conflicting observations, two distinct LOGINs, forged GUC denial, append-only
+triggers and legacy outbox separation. This is not production provisioning.
+Catalog/role attestation must still be extended before registering V5 or
+connecting a service endpoint. Real test execution must be observed in CI.
