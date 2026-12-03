@@ -96,3 +96,20 @@ one transaction, rather than permitting the new table as an unreviewed grant.
 The existing real PostgreSQL test upgrades a V4 schema, re-enters V5,
 rejects V4 readers/migrators on V5 and detects V5 history corruption. No
 production CLI or service enables V5; deployment wiring remains HOLD.
+
+## Upgrade acceptance and legacy stress fixture synchronization
+
+A mandatory PostgreSQL test now covers fresh V5 and actual V4-to-V5 upgrade
+with an existing committed DecisionRecord and leased Outbox event. Compare
+complete stored JSONB rows and V1–V4 migration history before/after, verify
+idempotent legacy replay, and exercise an independent restricted attestor
+LOGIN (history/catalog read only, no payload read or DDL). The legacy-data
+fixture uses the disposable schema owner for seeding/replay; it is not a
+production credential or deployment proof.
+
+Investigation of Core CI 47061921951 found an unguarded deferred DROP/CREATE
+in the TRUNCATE restoration worker while read-only attestors can still run.
+All worker cleanup mutations now take the same catalogGate as normal DDL.
+The old fail-closed checks and concurrent unrelated DDL remain unchanged.
+This is a concrete fixture race consistent with the observed failure; the
+exact historical interleaving and current-head GREEN require verification.
