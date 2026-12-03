@@ -152,7 +152,11 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := newMetadataReceiptSigner(trust, private)
+	authority, err := newMetadataReceiptAuthority(1, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := authority.bindSigner(private)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,13 +294,19 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rotated.verify(wire, resolver, expected, first); err != nil {
+	if err := authority.install(1, 2, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if got, created, err := signer.commit(ctx, store, resolver, expected, now); !errors.Is(err, ErrAuthorityRejected) || created || got != nil {
+		t.Fatalf("stale signer released receipt: %v", err)
+	}
+	if err := authority.verify(wire, resolver, expected, first); err != nil {
 		t.Fatalf("retained receipt rejected after rotation: %v", err)
 	}
-	if _, err := newMetadataReceiptSigner(rotated, private); !errors.Is(err, ErrAuthorityRejected) {
+	if _, err := authority.bindSigner(private); !errors.Is(err, ErrAuthorityRejected) {
 		t.Fatal("verify-only key allowed to sign")
 	}
-	nextSigner, err := newMetadataReceiptSigner(rotated, nextPrivate)
+	nextSigner, err := authority.bindSigner(nextPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +317,7 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if err != nil || created || bytes.Equal(rotatedWire, wire) {
 		t.Fatalf("rotation did not re-sign original committed record: %v", err)
 	}
-	if err := rotated.verify(rotatedWire, resolver, expected, first); err != nil {
+	if err := authority.verify(rotatedWire, resolver, expected, first); err != nil {
 		t.Fatalf("rotated receipt rejected: %v", err)
 	}
 	if err := trust.verify(rotatedWire, resolver, expected, first); !errors.Is(err, ErrAuthorityRejected) {
@@ -318,10 +328,19 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := revoked.verify(wire, resolver, expected, first); !errors.Is(err, ErrAuthorityRejected) {
+	if err := authority.install(2, 3, revoked); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.install(3, 4, rotated); !errors.Is(err, ErrAuthorityRejected) {
+		t.Fatal("revoked snapshot rolled back")
+	}
+	if got, created, err := nextSigner.commit(ctx, store, resolver, expected, now); !errors.Is(err, ErrAuthorityRejected) || created || got != nil {
+		t.Fatalf("stale revision signer accepted: %v", err)
+	}
+	if err := authority.verify(wire, resolver, expected, first); !errors.Is(err, ErrAuthorityRejected) {
 		t.Fatal("revoked key accepted")
 	}
-	if err := revoked.verify(rotatedWire, resolver, expected, first); err != nil {
+	if err := authority.verify(rotatedWire, resolver, expected, first); err != nil {
 		t.Fatalf("active receipt rejected by revoked-key snapshot: %v", err)
 	}
 	wrongTenant, err := newMetadataReceiptTrust("other-tenant", issuer, []metadataReceiptKey{{pub, metadataReceiptActive}})

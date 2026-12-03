@@ -145,3 +145,19 @@ This is a static snapshot model, not a live key registry, monotonic epoch or
 production KMS, and cannot revoke already-issued receipts at a stale consumer.
 No runtime caller may supply the signer configuration or key. Service wiring,
 consumer interoperability and revocation propagation remain mandatory.
+
+## In-process monotonic receipt authority
+
+A private authority now owns the current immutable trust snapshot and positive
+revision. Updates require exact CAS and contiguous increment, same tenant and
+issuer, and retention of all historical key states. Verify-only cannot become
+active again and revoked tombstones cannot be removed or reactivated. Newly
+introduced keys must be active. The bounded 16-key history fails closed at
+capacity pending durable tombstone governance. A signer handle is bound to
+one revision; issuance holds a read lock for its bounded transaction/signature
+while installation holds a write lock. Verification uses the current snapshot.
+Tests cover competing CAS updates, stale revisions, skipped versions, removal,
+reactivation, rotation, and revoked receipt rejection through the authority.
+This is process-local only: a restart can load an old snapshot without a
+trusted durable anchor, and other processes can remain stale. No assertion
+about network delivery after revocation, production key custody or Permit.
