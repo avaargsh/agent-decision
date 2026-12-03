@@ -73,3 +73,14 @@ and restoration must pass. The dedicated verbose PostgreSQL workflow step
 requires an explicit PASS marker, not an environment-dependent test skip.
 Exact deparser output must still be validated on the current head; RLS
 predicate equivalence, effective ACLs and migration registration remain HOLD.
+
+## Candidate RLS and role ACL proof
+
+Pin both PostgreSQL 16 RLS predicates to the reviewed deparsed expression,
+with layout normalization only; same-name OR true changes must fail. Verify
+the new relation's effective table and column ACLs on actual pinned LOGINs,
+including role mapping, ownership, forbidden mutation and grant options.
+Test two application logins and one dispatcher, including column-only grants,
+grant-option drift and missing required privileges. This helper is not the
+complete V4/V5 role audit; full allowlist integration and checksummed migration
+registration remain blocked until exact-head real PostgreSQL proof.

@@ -9,9 +9,9 @@ import (
 
 // verifyMetadataCandidateCatalogShape is an unpublished V5 building block.
 // The caller must pin search_path to the reviewed schema. This checks
-// structural invariants plus exact CHECK expressions and mutation handler.
-// Policy expression equivalence, migration history and effective runtime ACLs
-// still require independent attestation. Do not use as a readiness gate.
+// structural invariants plus reviewed CHECK, RLS and mutation handler.
+// Migration history and full runtime role attestation remain separate.
+// Do not use this unpublished check as a production readiness gate.
 func verifyMetadataCandidateCatalogShape(ctx context.Context, tx *sql.Tx) error {
 	var ok bool
 	err := tx.QueryRowContext(ctx, `
@@ -80,7 +80,10 @@ func verifyMetadataCandidateCatalogShape(ctx context.Context, tx *sql.Tx) error 
 	if err != nil || !ok {
 		return fmt.Errorf("%w: metadata candidate catalog shape: %v", ErrCatalogDrift, err)
 	}
-	return verifyMetadataCandidateChecks(ctx, tx)
+	if err := verifyMetadataCandidateChecks(ctx, tx); err != nil {
+		return err
+	}
+	return verifyMetadataCandidatePolicies(ctx, tx)
 }
 
 // Pin reviewed expressions, not values learned from the installed catalog.
@@ -130,6 +133,37 @@ func verifyMetadataCandidateChecks(ctx context.Context, tx *sql.Tx) error {
 END;`
 	if err != nil || !valid || strings.TrimSpace(source) != expected {
 		return fmt.Errorf("%w: metadata mutation handler source/attributes: %v", ErrCatalogDrift, err)
+	}
+	return nil
+}
+
+// PostgreSQL 16 deparses the approved RLS predicates into this expression.
+// Normalize layout only; never lowercase literals or accept token subsets.
+// A different server deparser requires explicit compatibility review.
+func verifyMetadataCandidatePolicies(ctx context.Context, tx *sql.Tx) error {
+	const expected = "((tenant_id = NULLIF(current_setting('decision.tenant_id'::text, true), ''::text)) AND (EXISTS ( SELECT 1 FROM decision_tenant_logins login WHERE ((login.login_role = SESSION_USER) AND (login.login_kind = 'application'::text) AND (login.tenant_id = metadata_decision_records.tenant_id)))))"
+	for _, policy := range []struct{ name, command string }{
+		{"metadata_records_tenant_select", "r"},
+		{"metadata_records_tenant_insert", "a"},
+	} {
+		var using, check string
+		err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(pg_catalog.pg_get_expr(p.polqual,p.polrelid),''),
+			       COALESCE(pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid),'')
+			FROM pg_catalog.pg_policy p
+			WHERE p.polrelid = pg_catalog.to_regclass('metadata_decision_records')
+			  AND p.polname = $1 AND p.polcmd::text = $2
+		`, policy.name, policy.command).Scan(&using, &check)
+		normalize := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+		wantUsing, wantCheck := "", ""
+		if policy.command == "r" {
+			wantUsing = expected
+		} else {
+			wantCheck = expected
+		}
+		if err != nil || normalize(using) != wantUsing || normalize(check) != wantCheck {
+			return fmt.Errorf("%w: metadata policy %s: USING=%q CHECK=%q: %v", ErrCatalogDrift, policy.name, normalize(using), normalize(check), err)
+		}
 	}
 	return nil
 }

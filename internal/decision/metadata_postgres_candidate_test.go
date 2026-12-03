@@ -130,7 +130,7 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	}
 	dbA, pinA := open(roleA)
 	defer dbA.Close()
-	dbB, _ := open(roleB)
+	dbB, pinB := open(roleB)
 	defer dbB.Close()
 	dbD, pinD := open(dispatcher)
 	defer dbD.Close()
@@ -324,6 +324,52 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	exec("CREATE OR REPLACE FUNCTION " + handler + " RETURNS trigger LANGUAGE plpgsql AS $metadata_handler$\nBEGIN\n    RAISE EXCEPTION 'decision_records are append-only';\nEND;\n$metadata_handler$")
 	if err := checkShape(); err != nil {
 		t.Fatalf("restored handler rejected: %v", err)
+	}
+
+	// Preserve policy names, commands and shape while weakening predicates.
+	// The independently pinned expression must reject both USING and CHECK.
+	predicate := "tenant_id = NULLIF(pg_catalog.current_setting('decision.tenant_id', true), '') AND EXISTS (SELECT 1 FROM " + schema + ".decision_tenant_logins AS login WHERE login.login_role = SESSION_USER AND login.login_kind = 'application' AND login.tenant_id = metadata_decision_records.tenant_id)"
+	for _, policy := range []struct{ name, clause string }{
+		{"metadata_records_tenant_select", "USING"},
+		{"metadata_records_tenant_insert", "WITH CHECK"},
+	} {
+		prefix := "ALTER POLICY " + policy.name + " ON " + table + " " + policy.clause
+		exec(prefix + " ((" + predicate + ") OR true)")
+		if err := checkShape(); !errors.Is(err, ErrCatalogDrift) {
+			t.Fatalf("same-name weakened policy %s accepted: %v", policy.name, err)
+		}
+		exec(prefix + " (" + predicate + ")")
+		if err := checkShape(); err != nil {
+			t.Fatalf("restored policy %s rejected: %v", policy.name, err)
+		}
+	}
+
+	// Verify privileges on real authenticated sessions, not role names alone.
+	auditA := func() error { return verifyMetadataCandidateRole(ctx, dbA, schema, RuntimeRoleApplication, pinA) }
+	auditB := func() error { return verifyMetadataCandidateRole(ctx, dbB, schema, RuntimeRoleApplication, pinB) }
+	auditD := func() error { return verifyMetadataCandidateRole(ctx, dbD, schema, RuntimeRoleDispatcher, pinD) }
+	for _, audit := range []func() error{auditA, auditB, auditD} {
+		if err := audit(); err != nil {
+			t.Fatalf("baseline metadata role audit: %v", err)
+		}
+	}
+	for _, drift := range []struct{
+		weaken, restore string
+		audit func() error
+	}{
+		{"GRANT UPDATE (payload) ON " + table + " TO " + roleA, "REVOKE UPDATE (payload) ON " + table + " FROM " + roleA, auditA},
+		{"GRANT SELECT (payload) ON " + table + " TO " + dispatcher, "REVOKE SELECT (payload) ON " + table + " FROM " + dispatcher, auditD},
+		{"GRANT SELECT ON " + table + " TO " + roleA + " WITH GRANT OPTION", "REVOKE GRANT OPTION FOR SELECT ON " + table + " FROM " + roleA, auditA},
+		{"REVOKE INSERT ON " + table + " FROM " + roleB, "GRANT INSERT ON " + table + " TO " + roleB, auditB},
+	} {
+		exec(drift.weaken)
+		if err := drift.audit(); !errors.Is(err, ErrCatalogDrift) {
+			t.Fatalf("metadata role audit accepted drift %s: %v", drift.weaken, err)
+		}
+		exec(drift.restore)
+		if err := drift.audit(); err != nil {
+			t.Fatalf("restored metadata role rejected: %v", err)
+		}
 	}
 	// Legacy outbox must remain untouched by metadata transactions.
 	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+schema+".outbox_events").Scan(&count); err != nil || count != 0 {
