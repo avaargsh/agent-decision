@@ -113,3 +113,19 @@ All worker cleanup mutations now take the same catalogGate as normal DDL.
 The old fail-closed checks and concurrent unrelated DDL remain unchanged.
 This is a concrete fixture race consistent with the observed failure; the
 exact historical interleaving and current-head GREEN require verification.
+
+## Private committed receipt candidate
+
+The private commitMetadataReceipt path signs a canonical Ed25519 envelope
+only after saveOrGetMetadataCandidate returns successful COMMIT. The signature
+has a dedicated domain, pinned issuer and public-key digest, tenant,
+invocation, plan, full observation and record hashes, and record creation
+time. Same committed record and issuer/key produce identical bytes; record
+creation time is not a claim about signing time or database commit time.
+Verifier requires a separately trusted key/issuer and independent observation
+and record. Tests cover actual COMMIT failure (no wire), committed replay,
+conflict, wrong key/issuer, changed authority, alternate record, invalid
+signature and noncanonical/unknown fields. This is a historical attestation,
+not live authorization. Key custody/rotation, revocation, fresh authority
+resolution at service boundary, independent consumer verification and
+EngageGuard Permit/PEP are still required. No route or release is enabled.

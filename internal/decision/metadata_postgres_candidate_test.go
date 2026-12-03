@@ -3,6 +3,7 @@ package decision
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"database/sql"
 	"errors"
@@ -142,6 +143,11 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	pub, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := "decision-metadata-test"
 
 	// Inject a deferred database error, not a mock commit failure. The row
 	// is visible to its own transaction before COMMIT but must roll back.
@@ -149,6 +155,9 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	exec("CREATE CONSTRAINT TRIGGER metadata_fail_commit AFTER INSERT ON " + table + " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".reject_metadata_commit_fixture()")
 	if got, created, err := store.saveOrGetMetadataCandidate(ctx, resolver, expected, now); !errors.Is(err, ErrStoreUnavailable) || !strings.Contains(err.Error(), "commit metadata candidate") || !strings.Contains(err.Error(), "injected metadata commit failure") || created || got != (metadataRecordCandidate{}) {
 		t.Fatalf("commit failure leaked record or unexpected failure: %v", err)
+	}
+	if wire, created, err := store.commitMetadataReceipt(ctx, resolver, expected, now, issuer, private); !errors.Is(err, ErrStoreUnavailable) || created || wire != nil {
+		t.Fatalf("failed COMMIT released receipt: %v", err)
 	}
 	var count int
 	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 0 {
@@ -211,6 +220,57 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 		t.Fatalf("unexpected ledger row count: %d %v", count, err)
 	}
 
+
+	// Receipt is signed only after successful persistence, and replay of the
+	// same stored record is deterministic for the same pinned issuer/key.
+	wire, created, err := store.commitMetadataReceipt(ctx, resolver, expected, now.Add(time.Second), issuer, private)
+	if err != nil || created || len(wire) == 0 {
+		t.Fatalf("receipt on committed replay: %v", err)
+	}
+	if err := verifyMetadataCommitReceipt(wire, pub, issuer, resolver, expected, first); err != nil {
+		t.Fatalf("verify committed receipt: %v", err)
+	}
+	again, created, err := store.commitMetadataReceipt(ctx, resolver, expected, now.Add(2*time.Second), issuer, private)
+	if err != nil || created || !bytes.Equal(again, wire) {
+		t.Fatalf("receipt replay was not deterministic: %v", err)
+	}
+	if got, created, err := store.commitMetadataReceipt(ctx, resolver, changed, now, issuer, private); !errors.Is(err, ErrConflict) || created || got != nil {
+		t.Fatalf("conflicting observation released receipt: %v", err)
+	}
+	if err := verifyMetadataCommitReceipt(wire, pub, "other-issuer", resolver, expected, first); err == nil {
+		t.Fatal("wrong issuer accepted")
+	}
+	otherKey, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyMetadataCommitReceipt(wire, otherKey, issuer, resolver, expected, first); err == nil {
+		t.Fatal("wrong key accepted")
+	}
+	if err := verifyMetadataCommitReceipt(wire, pub, issuer, resolver, changed, first); err == nil {
+		t.Fatal("changed independent observation accepted")
+	}
+	later, err := resolver.sealRecordCandidate(expected, first.CreatedAt.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyMetadataCommitReceipt(wire, pub, issuer, resolver, expected, later); err == nil {
+		t.Fatal("receipt accepted for another record of same observation")
+	}
+	var envelope metadataCommitReceipt
+	if err := json.Unmarshal(wire, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	envelope.Signature[0] ^= 1
+	tampered, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range [][]byte{tampered, append([]byte(" "), wire...), []byte(strings.TrimSuffix(string(wire), "}") + ",\"permit\":true}")} {
+		if err := verifyMetadataCommitReceipt(invalid, pub, issuer, resolver, expected, first); err == nil {
+			t.Fatal("invalid receipt accepted")
+		}
+	}
 	// Prove BYTEA is precisely the first committed canonical envelope.
 	want, err := json.Marshal(first)
 	if err != nil {
