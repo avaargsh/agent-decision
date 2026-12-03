@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMetadataDualAuthorityResolvesOnlyMatchingCurrentSources(t *testing.T) {
@@ -118,10 +119,80 @@ func TestMetadataDualAuthorityResolvesOnlyMatchingCurrentSources(t *testing.T) {
 			} else if err == nil || got != (metadataResolvedCandidate{}) {
 				t.Fatalf("invalid observations returned plan: %+v %v", got, err)
 			}
+			rc, ac, order = 0, 0, nil
+			record, recordErr := resolver.resolveRecord(context.Background(), r.RunID, r.InvocationID)
+			if tc.name == "valid" {
+				if recordErr != nil || record.Runtime != got.Runtime || record.ACP != got.ACP || record.Plan != got.Plan || strings.Join(order, "") != "RARAR" {
+					t.Fatalf("record did not preserve resolved observations: %v", recordErr)
+				}
+				verifyMetadataRecordFixture(t, resolver, got, record)
+			} else if recordErr == nil || record != (metadataRecordCandidate{}) {
+				t.Fatal("denied observations produced a record")
+			}
 			before := rc + ac
 			if _, err := resolver.resolve(context.Background(), "../escape", r.InvocationID); err == nil || rc+ac != before {
 				t.Fatal("invalid selector reached transport")
 			}
 		})
+	}
+}
+
+func verifyMetadataRecordFixture(t *testing.T, resolver *metadataCandidateResolver, original metadataResolvedCandidate, record metadataRecordCandidate) {
+	t.Helper()
+	encode := func(r metadataRecordCandidate) []byte {
+		t.Helper()
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if record.SchemaVersion != metadataRecordCandidateSchema || !digestRe.MatchString(record.ObservationSHA256) || !digestRe.MatchString(record.RecordSHA256) || record.CreatedAt.IsZero() || record.CreatedAt.Nanosecond()%1000 != 0 {
+		t.Fatal("invalid record identity")
+	}
+	raw := encode(record)
+	if got, err := resolver.verifyRecordCandidate(raw, original); err != nil || got != record {
+		t.Fatalf("valid record replay: %v", err)
+	}
+	later, err := resolver.sealRecordCandidate(original, record.CreatedAt.Add(time.Second))
+	if err != nil || later.ObservationSHA256 != record.ObservationSHA256 || later.RecordSHA256 == record.RecordSHA256 {
+		t.Fatal("observation fingerprint and record checksum not separated")
+	}
+	for _, edit := range []func(*metadataResolvedCandidate){
+		func(v *metadataResolvedCandidate) { v.ACP.Authority.PrincipalID = "principal-2" },
+		func(v *metadataResolvedCandidate) { v.Runtime.ExecutionID = "44444444-4444-4444-8444-444444444444" },
+		func(v *metadataResolvedCandidate) {
+			v.Runtime.RequestDigest = "sha256:" + strings.Repeat("9", 64)
+			v.ACP.Authority.RequestDigest = v.Runtime.RequestDigest
+		},
+		func(v *metadataResolvedCandidate) {
+			v.Runtime.ConfigDigest = "sha256:" + strings.Repeat("9", 64)
+			v.ACP.Authority.ConfigDigest = v.Runtime.ConfigDigest
+		},
+	} {
+		changed := original
+		edit(&changed)
+		other, err := resolver.sealRecordCandidate(changed, record.CreatedAt)
+		if err != nil || other.Plan.PlanHash != record.Plan.PlanHash || other.ObservationSHA256 == record.ObservationSHA256 || other.RecordSHA256 == record.RecordSHA256 {
+			t.Fatal("full observation drift not committed")
+		}
+		if _, err := resolver.verifyRecordCandidate(encode(other), original); err == nil {
+			t.Fatal("self-consistent changed observation replay accepted")
+		}
+	}
+	bad := record
+	bad.Plan.PlanHash = strings.Repeat("0", 64)
+	for _, wire := range [][]byte{encode(bad), []byte(strings.Replace(string(raw), `"schema_version":`, `"schema_version":"duplicate","schema_version":`, 1)), []byte(strings.TrimSuffix(string(raw), "}") + `,"permit":"untrusted"}`)} {
+		if got, err := resolver.verifyRecordCandidate(wire, original); err == nil || got != (metadataRecordCandidate{}) {
+			t.Fatal("invalid record replay returned content")
+		}
+	}
+	badResolved := original
+	badResolved.Plan.PlanHash = strings.Repeat("0", 64)
+	if _, err := resolver.sealRecordCandidate(badResolved, record.CreatedAt); err == nil {
+		t.Fatal("invalid plan sealed into record")
+	}
+	if _, err := resolver.sealRecordCandidate(original, time.Time{}); err == nil {
+		t.Fatal("zero creation time accepted")
 	}
 }

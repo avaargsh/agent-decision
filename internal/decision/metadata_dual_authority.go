@@ -80,7 +80,18 @@ func (c *metadataCandidateResolver) readACP(ctx context.Context, r RuntimeMetada
 	if ctx.Err() != nil {
 		return fail(ErrAuthorityUnavailable)
 	}
-	if !decodeACP(bytes.TrimSpace(raw), 8192, &a, true) || a.SchemaVersion != metadataACPSchema || a.Authority.SchemaVersion != "acp.run-authority.v1" || a.Authority.binding() != RuntimeDecisionAuthority(r).acpBinding() || !nameRe.MatchString(a.Authority.PrincipalID) || a.Capability != c.capability || a.ToolBindingDigest != c.toolBinding || a.InputDigest != r.InputDigest || strings.ContainsRune(a.Scope.Arguments.DatasetURN, unicode.ReplacementChar) {
+	if !decodeACP(bytes.TrimSpace(raw), 8192, &a, true) {
+		return fail(ErrAuthorityRejected)
+	}
+	return c.bindACP(r, a)
+}
+
+// bindACP applies the same consistency checks to live and record candidates.
+func (c *metadataCandidateResolver) bindACP(r RuntimeMetadataAuthority, a metadataACPObservation) (metadataACPObservation, MetadataPlanCandidate, error) {
+	fail := func(err error) (metadataACPObservation, MetadataPlanCandidate, error) {
+		return metadataACPObservation{}, MetadataPlanCandidate{}, err
+	}
+	if !validMetadataPins(c.capability, c.toolBinding) || a.SchemaVersion != metadataACPSchema || a.Authority.SchemaVersion != "acp.run-authority.v1" || a.Authority.binding() != RuntimeDecisionAuthority(r).acpBinding() || !nameRe.MatchString(a.Authority.PrincipalID) || a.Capability != c.capability || a.ToolBindingDigest != c.toolBinding || a.InputDigest != r.InputDigest || strings.ContainsRune(a.Scope.Arguments.DatasetURN, unicode.ReplacementChar) {
 		return fail(ErrAuthorityRejected)
 	}
 	// Recompute the Runtime commitment from the typed, independently read
