@@ -215,7 +215,7 @@ func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema st
 			return fmt.Errorf("%w: unexpected effective table/column grants on %s", ErrCatalogDrift, item.table)
 		}
 	}
-	if err := verifyUnreviewedDatabaseAccessTx(ctx, tx, schema, metadataV5, false); err != nil {
+	if err := verifyUnreviewedDatabaseAccessTx(ctx, tx, schema, metadataV5, false, false); err != nil {
 		return err
 	}
 
@@ -235,7 +235,7 @@ func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema st
 // ACLs and the actual LOGIN. Trust roles have a disjoint two-table allowlist.
 // Existing application/dispatcher behavior is preserved, including denial
 // of any effective access to the trust relations.
-func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema string, metadataV5, trustOnly bool) error {
+func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema string, metadataV5, trustOnly, checkpointOnly bool) error {
 	// An allowlisted table ACL alone is insufficient: a second table, view,
 	// foreign table, materialized view or sequence in the same schema could
 	// expose additional tenant data through an unintended grant. Check effective
@@ -248,8 +248,9 @@ func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema st
 			JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 			WHERE ns.nspname = $1
 			  AND NOT (
-			    ($3::boolean AND rel.relname IN ('metadata_receipt_trust_history','metadata_receipt_trust_logins'))
-			    OR (NOT $3::boolean AND (
+			    ($4::boolean AND rel.relname IN ('receipt_checkpoints','receipt_checkpoint_logins'))
+			    OR (NOT $4::boolean AND $3::boolean AND rel.relname IN ('metadata_receipt_trust_history','metadata_receipt_trust_logins'))
+			    OR (NOT $4::boolean AND NOT $3::boolean AND (
 			      rel.relname IN ('schema_migrations','decision_tenant_logins','decision_records','outbox_events')
 			      OR ($2::boolean AND rel.relname='metadata_decision_records')
 			    ))
@@ -279,7 +280,7 @@ func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema st
 			    ELSE false
 			  END
 		)
-	`, schema, metadataV5, trustOnly).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
+	`, schema, metadataV5, trustOnly, checkpointOnly).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
 		return fmt.Errorf("%w: unexpected effective access to unreviewed schema relation", ErrCatalogDrift)
 	}
 

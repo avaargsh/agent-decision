@@ -249,3 +249,17 @@ one tenant/issuer; multi-tenant checkpoint RLS, physical isolation, signed
 publication, cross-instance signing fence and service wiring are not proved.
 Neither a second read nor a hash chain prevents coordinated privileged
 rollback of both databases. No production release is enabled.
+
+## Checkpoint scoped LOGIN and exact catalog candidate
+
+Move checkpoint DDL to a separate reviewed test fixture. Add owner-managed
+LOGIN mapping, self-only mapping read, FORCE RLS on checkpoint history and
+publisher-only INSERT. Bind the actual LOGIN scope and verify exact reviewed
+relation/primary key/CHECK/policy/trigger/handler definitions in each checkpoint
+transaction. Reuse global effective-access audit with a disjoint checkpoint
+allowlist, and revoke PUBLIC function EXECUTE. Tests exercise direct cross-tenant
+and cross-issuer writes, reader INSERT drift/RLS, FORCE RLS, trigger and policy
+drift, column PUBLIC grants and extra relation access. Previous digest syntax
+and chain continuity remain enforced in application replay. Fixture still uses
+one cluster and unregistered installation SQL, not a production checkpoint
+migration or independent administrator custody. No cross-database atomic fence.

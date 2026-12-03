@@ -114,18 +114,21 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	defer checkAdmin.Close()
 	checkExec:=func(q string){t.Helper();if _,err:=checkAdmin.ExecContext(ctx,q);err!=nil { t.Fatal(err) }}
 	checkExec("CREATE SCHEMA "+checkSchema)
-	checkExec("CREATE TABLE anchor.receipt_checkpoints (tenant_id text NOT NULL, issuer text NOT NULL, revision bigint NOT NULL CHECK(revision BETWEEN 1 AND 256), digest text NOT NULL CHECK(digest ~ '^[a-f0-9]{64}$'), previous_digest text NOT NULL, PRIMARY KEY(tenant_id,issuer,revision))")
-	checkExec("REVOKE ALL ON anchor.receipt_checkpoints FROM PUBLIC")
-	checkExec("CREATE FUNCTION anchor.reject_checkpoint_mutation() RETURNS trigger LANGUAGE plpgsql AS $checkpoint_guard$ BEGIN RAISE EXCEPTION 'checkpoint is append-only'; END; $checkpoint_guard$")
-	for _,event:=range []string{"UPDATE","DELETE","TRUNCATE"} {
-		level:="ROW"
-		if event=="TRUNCATE" { level="STATEMENT" }
-		checkExec("CREATE TRIGGER guard_"+event+" BEFORE "+event+" ON anchor.receipt_checkpoints FOR EACH "+level+" EXECUTE FUNCTION anchor.reject_checkpoint_mutation()")
-	}
+	source,err:=os.ReadFile("testdata/receipt_checkpoint_install_candidate.sql")
+	if err!=nil { t.Fatal(err) }
+	checkTx,err:=checkAdmin.BeginTx(ctx,nil)
+	if err!=nil { t.Fatal(err) }
+	defer checkTx.Rollback()
+	if _,err:=checkTx.ExecContext(ctx,"SET LOCAL search_path TO anchor, pg_catalog, pg_temp");err!=nil { t.Fatal(err) }
+	if _,err:=checkTx.ExecContext(ctx,string(source));err!=nil { t.Fatal(err) }
+	if err:=checkTx.Commit();err!=nil { t.Fatal(err) }
 	for _,role:=range []string{checkPub,checkRead} {
 		checkExec("CREATE ROLE "+role+" LOGIN PASSWORD 'ephemeral_"+role+"'")
 		checkExec("GRANT USAGE ON SCHEMA anchor TO "+role)
-		checkExec("GRANT SELECT ON anchor.receipt_checkpoints TO "+role)
+		checkExec("GRANT SELECT ON anchor.receipt_checkpoints,anchor.receipt_checkpoint_logins TO "+role)
+		kind:="reader"
+		if role==checkPub { kind="publisher" }
+		if _,err:=checkAdmin.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoint_logins VALUES ($1,$2,$3,$4)",role,"tenant-a","decision",kind);err!=nil { t.Fatal(err) }
 	}
 	checkExec("GRANT INSERT ON anchor.receipt_checkpoints TO "+checkPub)
 	openCheck:=func(role string,publish bool)(*metadataCheckpointStore,*sql.DB){
@@ -185,6 +188,26 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed revocation suffix accepted") }
 	if err:=checkpoint.confirm(ctx,s,second,third);err!=nil { t.Fatal(err) }
 	if err:=checkpoint.confirm(ctx,s,second,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale checkpoint CAS accepted") }
+	// Real SQL bypass and same-name catalog drift are checked independently.
+	if _,err:=cpPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('foreign-tenant','decision',1,$1,'')",genesis.SHA256);err==nil { t.Fatal("cross-tenant checkpoint inserted") }
+	if _,err:=cpPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('tenant-a','foreign-issuer',1,$1,'')",genesis.SHA256);err==nil { t.Fatal("cross-issuer checkpoint inserted") }
+	checkExec("GRANT INSERT ON anchor.receipt_checkpoints TO "+checkRead)
+	if _,err:=crPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('tenant-a','decision',4,$1,$2)",third.SHA256,third.SHA256);err==nil { t.Fatal("reader RLS bypass") }
+	if _,err:=checkReader.current(ctx);!errors.Is(err,ErrCatalogDrift) { t.Fatal("reader ACL drift accepted") }
+	checkExec("REVOKE INSERT ON anchor.receipt_checkpoints FROM "+checkRead)
+	checkExec("CREATE TABLE anchor.extra_secret(payload text)")
+	for _,drift:=range []struct{weaken,restore string}{
+		{"ALTER TABLE anchor.receipt_checkpoints NO FORCE ROW LEVEL SECURITY","ALTER TABLE anchor.receipt_checkpoints FORCE ROW LEVEL SECURITY"},
+		{"ALTER TABLE anchor.receipt_checkpoints DISABLE TRIGGER checkpoint_no_update","ALTER TABLE anchor.receipt_checkpoints ENABLE TRIGGER checkpoint_no_update"},
+		{"ALTER POLICY checkpoint_history_insert ON anchor.receipt_checkpoints WITH CHECK (true)","ALTER POLICY checkpoint_history_insert ON anchor.receipt_checkpoints WITH CHECK (EXISTS (SELECT 1 FROM anchor.receipt_checkpoint_logins AS login WHERE login.login_role=SESSION_USER AND login.login_kind='publisher' AND login.tenant_id=receipt_checkpoints.tenant_id AND login.issuer=receipt_checkpoints.issuer))"},
+		{"GRANT SELECT (digest) ON anchor.receipt_checkpoints TO PUBLIC","REVOKE SELECT (digest) ON anchor.receipt_checkpoints FROM PUBLIC"},
+		{"GRANT SELECT ON anchor.extra_secret TO "+checkRead,"REVOKE SELECT ON anchor.extra_secret FROM "+checkRead},
+	} {
+		checkExec(drift.weaken)
+		if _,err:=checkReader.current(ctx);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("checkpoint drift accepted: %s: %v",drift.weaken,err) }
+		checkExec(drift.restore)
+		if head,err:=checkReader.current(ctx);err!=nil || head!=third { t.Fatalf("restored checkpoint: %v",err) }
+	}
 	if _,err:=s.install(ctx,third,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revocation reversed") }
 	// A new store and connection reconstruct current state using an external
 	// minimum checkpoint. No cached in-process revision is reused.

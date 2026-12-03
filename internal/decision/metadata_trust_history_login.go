@@ -49,5 +49,5 @@ func (s *metadataTrustHistoryStore) verifyTrustLoginTx(ctx context.Context,tx *s
 		`,s.schema,rel.name,rel.cols,rel.insert).Scan(&ok)
 		if err!=nil || !ok { return fmt.Errorf("%w: trust relation ACL %s",ErrCatalogDrift,rel.name) }
 	}
-	return verifyUnreviewedDatabaseAccessTx(ctx,tx,s.schema,false,true)
+	return verifyUnreviewedDatabaseAccessTx(ctx,tx,s.schema,false,true,false)
 }
