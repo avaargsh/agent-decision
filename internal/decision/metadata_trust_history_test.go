@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,9 +28,10 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	schema:="meta_trust_"+fmt.Sprint(time.Now().UnixNano())
 	if _,err:=db.ExecContext(ctx,"CREATE SCHEMA "+schema);err!=nil { t.Fatal(err) }
 	pubRole,readRole,foreignRole:=schema+"_p",schema+"_r",schema+"_f"
+	appRole:=schema+"_app"
 	defer func(){
 		_,_=db.Exec("DROP SCHEMA "+schema+" CASCADE")
-		for _,role:=range []string{pubRole,readRole,foreignRole} {
+		for _,role:=range []string{pubRole,readRole,foreignRole,appRole} {
 			_,_=db.Exec("DROP OWNED BY "+role)
 			_,_=db.Exec("DROP ROLE "+role)
 		}
@@ -150,9 +152,57 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	defer cpPool2.Close()
 	checkReader,crPool:=openCheck(checkRead,false)
 	defer crPool.Close()
+
+	// Use an actual application LOGIN and persisted Decision record alongside
+	// the trust-reader and checkpoint-reader pools.
+	exec("CREATE ROLE "+appRole+" LOGIN PASSWORD 'ephemeral_"+appRole+"'")
+	exec("GRANT USAGE ON SCHEMA "+schema+" TO "+appRole)
+	exec("GRANT SELECT ON "+schema+".decision_tenant_logins TO "+appRole)
+	exec("GRANT SELECT, INSERT ON "+schema+".decision_records,"+schema+".metadata_decision_records TO "+appRole)
+	exec("GRANT INSERT ON "+schema+".outbox_events TO "+appRole)
+	exec("INSERT INTO "+schema+".decision_tenant_logins(login_role,tenant_id,login_kind) VALUES ($1,$2,'application')",appRole,"tenant-a")
+	appDB,appPin:=open(appRole)
+	defer appDB.Close()
+	ledger,err:=newBoundPostgresStore(appDB,schema,"tenant-a",appPin)
+	if err!=nil { t.Fatal(err) }
+	p := metadataPlanFixture()
+	p.TenantID = "tenant-a"
+	p.Arguments.DatasetURN = "urn:li:dataset:(finance.销售<&>)"
+	p.Capability.InputSchemaRef = metadataInputSchemaRef
+	p.Capability.OutputSchemaRef = metadataOutputSchemaRef
+	digest := "sha256:" + strings.Repeat("a", 64)
+	r := RuntimeMetadataAuthority{SchemaVersion: runtimeMetadataAuthoritySchema, TenantID: p.TenantID, RunID: p.RunID, RunIntentID: p.RunAttemptID, RequestDigest: digest, WorkflowID: "agent-run/v1/" + p.RunID, ExecutionID: p.RunAttemptID, AttemptID: p.RunAttemptID, TurnID: p.TurnID, InvocationID: p.TurnID, AgentID: p.AgentID, AgentReleaseID: p.AgentReleaseID, SessionID: p.SessionID, ProjectID: p.ProjectID, SubjectID: p.SubjectID, ActorID: p.SubjectID, PolicyRevision: p.PolicyRevision, ConfigDigest: digest, Phase: "WAITING_AUTHORITY", Status: "RUNNING", BreakerState: "CLOSED", BreakerEpoch: 1, BreakerVersion: 1}
+	a := metadataACPObservation{SchemaVersion: metadataACPSchema, Authority: acpWireBinding{SchemaVersion: "acp.run-authority.v1", TenantID: r.TenantID, RunID: r.RunID, RunIntentID: r.RunIntentID, RequestDigest: r.RequestDigest, ProjectID: r.ProjectID, AgentID: r.AgentID, AgentReleaseID: r.AgentReleaseID, SessionID: r.SessionID, PrincipalID: "principal-1", SubjectID: r.SubjectID, ActorID: r.ActorID, PolicyRevision: r.PolicyRevision, ConfigDigest: r.ConfigDigest}, Scope: metadataCaptureScope{ResourceRef: p.ResourceRef, Arguments: p.Arguments}, Capability: p.Capability, ToolBindingDigest: p.ToolBindingDigest}
+	// An independent fixture encodes the Runtime typed input, including Go's
+	// JSON HTML escaping and UTF-8. Do not derive it from a response digest.
+	fixture := `{"objective":"datahub_lineage_capture","scope":{"resource_ref":"` + p.ResourceRef + `","arguments":{"dataset_urn":"urn:li:dataset:(finance.销售\u003c\u0026\u003e)","snapshot_digest":"` + p.Arguments.SnapshotDigest + `","candidate_digest":"` + p.Arguments.CandidateDigest + `","enrollment_digest":"` + p.Arguments.EnrollmentDigest + `"}}}`
+	r.InputDigest = "sha256:" + acpHash(append([]byte("runtime-metadata-decision-input-v1\x00"), []byte(fixture)...))
+	a.InputDigest = r.InputDigest
+
+	resolver := &metadataCandidateResolver{runtime: &metadataRuntimeClient{tenant: r.TenantID}, capability: p.Capability, toolBinding: p.ToolBindingDigest}
+	boundACP, plan, err := resolver.bindACP(r, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := metadataResolvedCandidate{Runtime: r, ACP: boundACP, Plan: plan}
+	historyReader,err:=newMetadataTrustHistoryStore(reader,schema,"tenant-a","decision",genesis,readerPin,metadataTrustReader)
+	if err!=nil { t.Fatal(err) }
+	gate,err:=newMetadataCheckpointReceiptGate(checkReader,historyReader)
+	if err!=nil { t.Fatal(err) }
+	if _,err:=newMetadataCheckpointReceiptGate(checkpoint,historyReader);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("publisher checkpoint used as receipt reader") }
+	if _,err:=newMetadataCheckpointReceiptGate(checkReader,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("publisher history used as receipt reader") }
+	if _,err:=gate.bindSigner(ctx,privateA);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("signer bound without checkpoint") }
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("missing independent checkpoint accepted") }
 	if err:=checkpoint.confirm(ctx,s,metadataTrustAnchor{},genesis);err!=nil { t.Fatal(err) }
 	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=genesis { t.Fatalf("confirmed genesis recovery: %v",err) }
+	oldSigner,err:=gate.bindSigner(ctx,privateA)
+	if err!=nil { t.Fatal(err) }
+	now:=time.Now().UTC().Truncate(time.Microsecond)
+	oldWire,created,err:=oldSigner.commit(ctx,ledger,resolver,expected,now)
+	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("checkpoint-bound first commit: %v",err) }
+	first,err:=resolver.sealRecordCandidate(expected,now)
+	if err!=nil { t.Fatal(err) }
+	if err:=gate.verify(ctx,oldWire,resolver,expected,first);err!=nil { t.Fatalf("checkpoint-bound verify: %v",err) }
 	if err:=s.initialize(ctx,initial);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("duplicate genesis accepted") }
 	type result struct{ anchor metadataTrustAnchor; err error }
 	results:=make(chan result,2)
@@ -170,6 +220,8 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	}
 	if winners!=1 || second.Revision!=2 { t.Fatalf("CAS winners: %d",winners) }
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed history accepted") }
+	if wire,created,err:=oldSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("unconfirmed rotation released receipt") }
+	if err:=gate.verify(ctx,oldWire,resolver,expected,first);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed rotation allowed verification") }
 	if err:=checkReader.confirm(ctx,s,genesis,second);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("checkpoint reader published") }
 	confirmResults:=make(chan error,2)
 	for _,writer:=range []*metadataCheckpointStore{checkpoint,checkpoint2} {
@@ -182,12 +234,27 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	for err:=range confirmResults { if err==nil { confirmed++ } else if !errors.Is(err,ErrAuthorityRejected) { t.Fatal(err) } }
 	if confirmed!=1 { t.Fatalf("checkpoint CAS winners: %d",confirmed) }
 	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=second { t.Fatalf("confirmed rotation recovery: %v",err) }
+	if wire,created,err:=oldSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("old checkpoint signer released receipt") }
+	if err:=gate.verify(ctx,oldWire,resolver,expected,first);err!=nil { t.Fatalf("verify-only historical receipt rejected: %v",err) }
+	rotatedSigner,err:=gate.bindSigner(ctx,privateB)
+	if err!=nil { t.Fatal(err) }
+	rotatedWire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,expected,now.Add(time.Second))
+	if err!=nil || created || len(rotatedWire)==0 || bytes.Equal(rotatedWire,oldWire) { t.Fatalf("checkpoint rotation replay: %v",err) }
+	if err:=gate.verify(ctx,rotatedWire,resolver,expected,first);err!=nil { t.Fatal(err) }
 	if _,err:=s.install(ctx,genesis,rotated);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale CAS accepted") }
 	third,err:=s2.install(ctx,second,revoked)
 	if err!=nil { t.Fatal(err) }
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("unconfirmed revocation suffix accepted") }
 	if err:=checkpoint.confirm(ctx,s,second,third);err!=nil { t.Fatal(err) }
 	if err:=checkpoint.confirm(ctx,s,second,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale checkpoint CAS accepted") }
+	if err:=gate.verify(ctx,oldWire,resolver,expected,first);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked receipt verified") }
+	if wire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("stale revision signer released receipt") }
+	if _,err:=gate.bindSigner(ctx,privateA);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked signer rebound") }
+	currentSigner,err:=gate.bindSigner(ctx,privateB)
+	if err!=nil { t.Fatal(err) }
+	currentWire,created,err:=currentSigner.commit(ctx,ledger,resolver,expected,now.Add(2*time.Second))
+	if err!=nil || created || !bytes.Equal(currentWire,rotatedWire) { t.Fatalf("current revision replay changed stored receipt: %v",err) }
+	if err:=gate.verify(ctx,currentWire,resolver,expected,first);err!=nil { t.Fatal(err) }
 	// Real SQL bypass and same-name catalog drift are checked independently.
 	if _,err:=cpPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('foreign-tenant','decision',1,$1,'')",genesis.SHA256);err==nil { t.Fatal("cross-tenant checkpoint inserted") }
 	if _,err:=cpPool.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints VALUES ('tenant-a','foreign-issuer',1,$1,'')",genesis.SHA256);err==nil { t.Fatal("cross-issuer checkpoint inserted") }
@@ -300,6 +367,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=db.ExecContext(ctx,"DELETE FROM "+table+" WHERE revision=3");err!=nil { t.Fatal(err) }
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" ENABLE TRIGGER metadata_trust_no_delete");err!=nil { t.Fatal(err) }
 	if _,_,err:=checkReader.recover(ctx,reopened);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("rollback behind independent checkpoint accepted") }
+	if wire,created,err:=currentSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("rollback released receipt") }
 	if _,_,err:=reopened.load(ctx,second);err!=nil { t.Fatalf("older valid prefix rejected: %v",err) }
 	// Same-index payload substitution must fail even with a valid prefix.
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_update");err!=nil { t.Fatal(err) }

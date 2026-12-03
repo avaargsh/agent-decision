@@ -263,3 +263,19 @@ drift, column PUBLIC grants and extra relation access. Previous digest syntax
 and chain continuity remain enforced in application replay. Fixture still uses
 one cluster and unregistered installation SQL, not a production checkpoint
 migration or independent administrator custody. No cross-database atomic fence.
+
+## Checkpoint-bound receipt issuance candidate
+
+Add a private receipt gate requiring independently bound checkpoint and
+history reader pools. Signer handles pin the confirmed revision/digest;
+recover before and after each real ledger commit/signature, reject changed
+or unavailable heads and return no wire on failure. Verification likewise
+uses freshly observed confirmed trust before and after verification. Existing
+raw helpers remain internal fixtures, not a production route. The mandatory
+dual-database test provisions an actual V5 application LOGIN and exercises
+receipt issuance, unconfirmed rotation denial, old signer rejection,
+verify-only history, revoked receipt denial, same-record replay and rollback.
+This is a sampled, non-atomic fence: concurrent changes between observations
+or after the final check can still race; a row can commit before final denial.
+No independent administrator custody, transport fence, live Permit or service
+wiring is claimed. Current-head CI required.
