@@ -180,6 +180,7 @@ func verifyMetadataRecordFixture(t *testing.T, resolver *metadataCandidateResolv
 			t.Fatal("self-consistent changed observation replay accepted")
 		}
 	}
+	verifyMetadataLedgerFixture(t, resolver, original, record)
 	bad := record
 	bad.Plan.PlanHash = strings.Repeat("0", 64)
 	for _, wire := range [][]byte{encode(bad), []byte(strings.Replace(string(raw), `"schema_version":`, `"schema_version":"duplicate","schema_version":`, 1)), []byte(strings.TrimSuffix(string(raw), "}") + `,"permit":"untrusted"}`)} {
@@ -194,5 +195,62 @@ func verifyMetadataRecordFixture(t *testing.T, resolver *metadataCandidateResolv
 	}
 	if _, err := resolver.sealRecordCandidate(original, time.Time{}); err == nil {
 		t.Fatal("zero creation time accepted")
+	}
+}
+
+func verifyMetadataLedgerFixture(t *testing.T, resolver *metadataCandidateResolver, original metadataResolvedCandidate, record metadataRecordCandidate) {
+	t.Helper()
+	row, err := resolver.prepareMetadataLedgerRow(original, record.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(record)
+	if err != nil || string(row.Payload) != string(raw) {
+		t.Fatal("ledger row did not preserve canonical bytes")
+	}
+	got, err := resolver.verifyMetadataLedgerRow(row, original)
+	if err != nil || got != record {
+		t.Fatalf("valid indexed row rejected: %v", err)
+	}
+	retry, err := resolver.prepareMetadataLedgerRow(original, record.CreatedAt.Add(time.Second))
+	if err != nil || retry.ObservationSHA256 != row.ObservationSHA256 || retry.RecordSHA256 == row.RecordSHA256 {
+		t.Fatal("retry observation identity must be stable, record identity must differ")
+	}
+	got, err = resolver.verifyMetadataLedgerRow(row, original)
+	if err != nil || got.CreatedAt != record.CreatedAt || got.RecordSHA256 != record.RecordSHA256 {
+		t.Fatal("retry must retain first stored timestamp and digest")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*metadataLedgerRow)
+	}{
+		{"schema", func(v *metadataLedgerRow) { v.SchemaVersion = "other" }},
+		{"tenant", func(v *metadataLedgerRow) { v.TenantID = "other" }},
+		{"invocation", func(v *metadataLedgerRow) { v.InvocationID = "other" }},
+		{"observation", func(v *metadataLedgerRow) { v.ObservationSHA256 = strings.Repeat("0", 64) }},
+		{"plan", func(v *metadataLedgerRow) { v.PlanHash = strings.Repeat("0", 64) }},
+		{"record", func(v *metadataLedgerRow) { v.RecordSHA256 = strings.Repeat("0", 64) }},
+		{"timestamp", func(v *metadataLedgerRow) { v.CreatedAt = v.CreatedAt.Add(time.Microsecond) }},
+		{"noncanonical payload", func(v *metadataLedgerRow) { v.Payload = append([]byte(" "), v.Payload...) }},
+		{"empty payload", func(v *metadataLedgerRow) { v.Payload = nil }},
+		{"payload from later record", func(v *metadataLedgerRow) { v.Payload = retry.Payload }},
+	} {
+		t.Run("indexed ledger "+tc.name, func(t *testing.T) {
+			bad := row
+			bad.Payload = append([]byte(nil), row.Payload...)
+			tc.edit(&bad)
+			if got, err := resolver.verifyMetadataLedgerRow(bad, original); err == nil || got != (metadataRecordCandidate{}) {
+				t.Fatal("corrupt indexed record accepted")
+			}
+		})
+	}
+	changed := original
+	changed.ACP.Authority.PrincipalID = "principal-2"
+	other, err := resolver.prepareMetadataLedgerRow(changed, record.CreatedAt)
+	if err != nil || other.PlanHash != row.PlanHash || other.ObservationSHA256 == row.ObservationSHA256 {
+		t.Fatal("fixture must drift only in full observation identity")
+	}
+	if got, err := resolver.verifyMetadataLedgerRow(other, original); err == nil || got != (metadataRecordCandidate{}) {
+		t.Fatal("self-consistent foreign observation accepted")
 	}
 }

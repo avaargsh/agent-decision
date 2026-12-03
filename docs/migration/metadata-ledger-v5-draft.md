@@ -1,0 +1,35 @@
+# Metadata Ledger V5 integration gate (draft)
+
+The private metadataLedgerRow codec is not a database migration, database
+commit, signed receipt, or authorization endpoint. Do not mount it.
+
+Proposed separate table: metadata_decision_records; preserve canonical bytes in
+BYTEA with a 32768-byte maximum. Persist schema_version, tenant_id,
+invocation_id, plan_hash, observation_sha256, record_sha256, created_at and
+payload. Use a tenant/invocation primary key. Enforce the schema version,
+digest syntax, nonempty identifiers and payload bounds. Do not write the old
+SRE decision_records or emit decision.recorded.v1 events.
+
+Before registering migration 0005:
+- Extend both MigrateInSchema and VerifyInstalledCatalogInSchema with exact
+  checksummed migration history; preserve V1-V4 bytes.
+- Extend catalog verification for table, types, constraints, indexes, RLS
+  policies, mutation triggers (UPDATE/DELETE/TRUNCATE) and schema ownership.
+- Extend role attestation, provisioning and all real LOGIN regression fixtures.
+  SELECT/INSERT only for authorized application roles; no dispatcher access.
+  RLS must bind SESSION_USER to the migrator-owned tenant login mapping AND the
+  transaction-local tenant GUC. GUC alone is not authentication.
+- Use bound PostgresStore.beginTenantTx; reject unbound stores. Independently
+  resolve observations before attempting a write; use ON CONFLICT DO NOTHING,
+  then read the existing row inside the transaction. Same observation replays
+  the original record; changed observations fail closed. Verify the full
+  payload and index columns before exposing any record. No result on commit
+  error, including ambiguous commit outcomes; retry through fresh resolution.
+- Prove fresh install, V4 upgrade, catalog drift rejection, two real application
+  LOGINs, dispatcher denial, concurrent same/different-observation writers,
+  rollback and byte-for-byte retrieval in PostgreSQL. Confirm legacy SRE and
+  outbox tests still pass.
+
+No receipt, Permit, production SQL or live DataHub capture is released by
+this slice. A separately verified commit receipt and revocation/PEP gates
+remain required.
