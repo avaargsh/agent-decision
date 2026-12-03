@@ -23,6 +23,34 @@ func checkpointSignerCommitForTest(ctx context.Context,signer *metadataCheckpoin
 	return wire,created,err
 }
 
+func waitForCheckpointAdvisoryWait(t *testing.T,ctx context.Context,db *sql.DB,role,database string,key int64) {
+	t.Helper()
+	waitCtx,cancel:=context.WithTimeout(ctx,5*time.Second)
+	defer cancel()
+	ticker:=time.NewTicker(10*time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			t.Fatalf("role %s did not wait on checkpoint advisory lock: %v",role,waitCtx.Err())
+		case <-ticker.C:
+			var waiting bool
+			err:=db.QueryRowContext(waitCtx,`
+				SELECT EXISTS (
+				  SELECT 1 FROM pg_catalog.pg_locks l
+				  JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid
+				  WHERE l.locktype='advisory' AND NOT l.granted
+				    AND a.usename=$1 AND a.datname=$2
+				    AND l.classid::bigint=(($3::bigint >> 32) & 4294967295)
+				    AND l.objid::bigint=($3::bigint & 4294967295)
+				    AND l.objsubid=1
+				)`,role,database,key).Scan(&waiting)
+			if err!=nil { t.Fatal(err) }
+			if waiting { return }
+		}
+	}
+}
+
 func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	dsn:=os.Getenv("DATABASE_URL")
 	if dsn=="" { t.Skip("DATABASE_URL is not configured") }
@@ -160,6 +188,29 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	defer cpPool2.Close()
 	checkReader,crPool:=openCheck(checkRead,false)
 	defer crPool.Close()
+	var scopeLock int64
+	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.hashtextextended(pg_catalog.json_build_array($1::text,$2::text)::text,0)","tenant-a","decision").Scan(&scopeLock);err!=nil { t.Fatal(err) }
+	// A raw publisher INSERT must take the trigger-enforced exclusive lock,
+	// even when it bypasses metadataCheckpointStore.confirm.
+	sharedFence,err:=checkReader.begin(ctx,false)
+	if err!=nil { t.Fatal(err) }
+	if err:=lockMetadataCheckpointScope(ctx,sharedFence,"tenant-a","decision",false);err!=nil { t.Fatal(err) }
+	directTx,err:=cpPool.BeginTx(ctx,nil)
+	if err!=nil { t.Fatal(err) }
+	directDone:=make(chan error,1)
+	go func(){
+		_,err:=directTx.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoints (tenant_id,issuer,revision,digest,previous_digest) VALUES ('tenant-a','decision',256,$1,$2)",strings.Repeat("f",64),genesis.SHA256)
+		directDone<-err
+	}()
+	waitForCheckpointAdvisoryWait(t,ctx,checkAdmin,checkPub,checkDBName,scopeLock)
+	if err:=sharedFence.Rollback();err!=nil { t.Fatal(err) }
+	select {
+	case err:=<-directDone:
+		if err!=nil { t.Fatalf("attested direct INSERT trigger: %v",err) }
+	case <-ctx.Done():
+		t.Fatal("direct checkpoint INSERT did not resume")
+	}
+	if err:=directTx.Rollback();err!=nil { t.Fatal(err) }
 
 	// Use an actual application LOGIN and persisted Decision record alongside
 	// the trust-reader and checkpoint-reader pools.
@@ -308,8 +359,6 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	confirmDone:=make(chan error,1)
 	go func(){confirmDone<-checkpoint.confirm(ctx,s,second,third)}()
 	// The publisher must be waiting for the signer's shared transaction fence.
-	var scopeLock int64
-	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.hashtextextended(pg_catalog.json_build_array($1::text,$2::text)::text,0)","tenant-a","decision").Scan(&scopeLock);err!=nil { t.Fatal(err) }
 	confirmCtx,stopConfirm:=context.WithTimeout(ctx,5*time.Second)
 	defer stopConfirm()
 	waitConfirm:=false

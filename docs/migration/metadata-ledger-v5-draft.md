@@ -313,3 +313,9 @@ using the same Checkpoint PostgreSQL authority and callback contract. Network
 failure after partial writes, database failover/lock loss, independent
 administrator compromise, and Guard/PEP effect fencing still need separate
 validation. No production HTTP handler or rollout is enabled.
+
+The PostgreSQL regression also acquires a shared scope fence through the
+reader LOGIN, attempts a raw publisher INSERT (without calling the store API),
+observes the publisher waiting in pg_locks, releases the reader transaction,
+and confirms the trigger resumes the insert. The test rolls the raw INSERT
+back, proving serialization without changing the checkpoint chain.
