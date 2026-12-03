@@ -29,7 +29,9 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=db.ExecContext(ctx,"CREATE SCHEMA "+schema);err!=nil { t.Fatal(err) }
 	pubRole,readRole,foreignRole:=schema+"_p",schema+"_r",schema+"_f"
 	appRole:=schema+"_app"
+	barrierSchema:=schema+"_barrier"
 	defer func(){
+		_,_=db.Exec("DROP SCHEMA IF EXISTS "+barrierSchema+" CASCADE")
 		_,_=db.Exec("DROP SCHEMA "+schema+" CASCADE")
 		for _,role:=range []string{pubRole,readRole,foreignRole,appRole} {
 			_,_=db.Exec("DROP OWNED BY "+role)
@@ -256,8 +258,10 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err!=nil { t.Fatal(err) }
 	lockID:=time.Now().UnixNano()
 	ledgerTable:=schema+".metadata_decision_records"
-	exec(fmt.Sprintf("CREATE FUNCTION %s.pause_receipt_commit() RETURNS trigger LANGUAGE plpgsql AS $receipt_barrier$ BEGIN PERFORM pg_catalog.pg_advisory_xact_lock(%d::bigint); RETURN NEW; END; $receipt_barrier$",schema,lockID))
-	exec("CREATE CONSTRAINT TRIGGER pause_receipt_commit AFTER INSERT ON "+ledgerTable+" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "+schema+".pause_receipt_commit()")
+	exec("CREATE SCHEMA "+barrierSchema)
+	exec("REVOKE ALL ON SCHEMA "+barrierSchema+" FROM PUBLIC")
+	exec(fmt.Sprintf("CREATE FUNCTION %s.pause_receipt_commit() RETURNS trigger LANGUAGE plpgsql AS $receipt_barrier$ BEGIN PERFORM pg_catalog.pg_advisory_xact_lock(%d::bigint); RETURN NEW; END; $receipt_barrier$",barrierSchema,lockID))
+	exec("CREATE CONSTRAINT TRIGGER pause_receipt_commit AFTER INSERT ON "+ledgerTable+" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "+barrierSchema+".pause_receipt_commit()")
 	barrier,err:=db.BeginTx(ctx,nil)
 	if err!=nil { t.Fatal(err) }
 	defer barrier.Rollback()
@@ -312,7 +316,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 		t.Fatalf("denied release must preserve real committed record: %v",err)
 	}
 	exec("DROP TRIGGER pause_receipt_commit ON "+ledgerTable)
-	exec("DROP FUNCTION "+schema+".pause_receipt_commit()")
+	exec("DROP SCHEMA "+barrierSchema+" CASCADE")
 	if err:=checkpoint.confirm(ctx,s,second,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("stale checkpoint CAS accepted") }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("revoked receipt verified") }
 	if wire,created,err:=rotatedSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("stale revision signer released receipt") }
