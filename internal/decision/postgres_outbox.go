@@ -52,6 +52,15 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 // resolves inside a transaction-local schema-first search_path, with pg_temp
 // explicitly LAST so temporary tables cannot shadow protected relations.
 func MigrateInSchema(ctx context.Context, db *sql.DB, schema string) error {
+	return migrateDecisionSchema(ctx, db, schema, false)
+}
+
+// Private M1 opt-in: no existing CLI, startup or service invokes this path.
+func migrateMetadataSchemaV5(ctx context.Context, db *sql.DB, schema string) error {
+	return migrateDecisionSchema(ctx, db, schema, true)
+}
+
+func migrateDecisionSchema(ctx context.Context, db *sql.DB, schema string, metadataV5 bool) error {
 	if db == nil {
 		return ErrStoreUnavailable
 	}
@@ -110,6 +119,14 @@ func MigrateInSchema(ctx context.Context, db *sql.DB, schema string) error {
 		{version: 2, name: "0002_decision_outbox.sql"},
 		{version: 3, name: "0003_append_only_truncate_guards.sql"},
 		{version: 4, name: "0004_tenant_row_level_security.sql"},
+	}
+	if metadataV5 {
+		migrations = append(migrations, struct {
+			version int
+			name string
+			source []byte
+			checksum string
+		}{version: 5, name: "0005_metadata_decision_records.sql"})
 	}
 	for i := range migrations {
 		source, err := schemamigrations.FS.ReadFile(migrations[i].name)
@@ -170,6 +187,11 @@ func MigrateInSchema(ctx context.Context, db *sql.DB, schema string) error {
 	// even if the schema_migrations metadata has not changed.
 	if err := verifyDecisionCatalog(ctx, tx); err != nil {
 		return err
+	}
+	if metadataV5 {
+		if err := verifyMetadataCandidateCatalogShape(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return storeUnavailable("commit migrations", err)

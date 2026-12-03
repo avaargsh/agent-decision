@@ -1,5 +1,4 @@
--- V5 candidate, exercised only in disposable PostgreSQL integration schemas.
--- Do not register or apply to a deployed schema before catalog and role proof.
+-- V5 metadata ledger: private opt-in migration, no default startup upgrade.
 CREATE TABLE metadata_decision_records (
     schema_version TEXT NOT NULL CHECK (schema_version = 'decision.metadata-record-candidate.v1'),
     tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),

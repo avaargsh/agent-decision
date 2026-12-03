@@ -110,6 +110,18 @@ func verifyTenantLoginMapping(ctx context.Context, db *sql.DB, schema, tenantID 
 }
 
 func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, role RuntimeDatabaseRole, binding *runtimeLoginBinding) error {
+	return verifyRuntimeDatabaseRoleVersion(ctx, db, schema, role, binding, false)
+}
+
+// V5 extends the existing full allowlist in the same read-only transaction.
+func verifyMetadataRuntimeRoleV5(ctx context.Context, db *sql.DB, schema string, role RuntimeDatabaseRole, binding runtimeLoginBinding) error {
+	if binding.Database == "" || binding.RoleName == "" || binding.RoleOID == 0 {
+		return ErrCatalogDrift
+	}
+	return verifyRuntimeDatabaseRoleVersion(ctx, db, schema, role, &binding, true)
+}
+
+func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema string, role RuntimeDatabaseRole, binding *runtimeLoginBinding, metadataV5 bool) error {
 	if db == nil {
 		return ErrStoreUnavailable
 	}
@@ -146,6 +158,16 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			{"decision_tenant_logins", "all", "", ""},
 			{"decision_records", "", "", ""},
 			{"outbox_events", "all", "", "attempts,available_at,last_error_code,lease_owner,lease_until,published_at"},
+		}
+	}
+	if metadataV5 {
+		if role == RuntimeRoleApplication {
+			policies = append(policies, policy{"metadata_decision_records", "all", "all", ""})
+		} else {
+			policies = append(policies, policy{"metadata_decision_records", "", "", ""})
+		}
+		if err := verifyMetadataCandidateACLTx(ctx, tx, schema, role); err != nil {
+			return err
 		}
 	}
 	for _, item := range policies {
@@ -205,6 +227,7 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 			WHERE ns.nspname = $1
 			  AND rel.relname NOT IN ('schema_migrations', 'decision_tenant_logins', 'decision_records', 'outbox_events')
+			  AND NOT ($2::boolean AND rel.relname = 'metadata_decision_records')
 			  AND CASE
 			    WHEN rel.relkind = 'S' THEN
 			      pg_catalog.has_sequence_privilege(current_user, rel.oid, 'USAGE')
@@ -230,7 +253,7 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			    ELSE false
 			  END
 		)
-	`, schema).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
+	`, schema, metadataV5).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
 		return fmt.Errorf("%w: unexpected effective access to unreviewed schema relation", ErrCatalogDrift)
 	}
 

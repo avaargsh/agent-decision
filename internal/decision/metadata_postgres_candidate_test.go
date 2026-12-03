@@ -81,34 +81,37 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	if err := MigrateInSchema(ctx, admin, schema); err != nil {
 		t.Fatal(err)
 	}
-	// Intentionally do not register V5 in schema_migrations: this SQL is
-	// test-only until catalog and ACL attestation are extended together.
-	source, err := os.ReadFile("testdata/metadata_ledger_v5_candidate.sql")
-	if err != nil {
+	// Upgrade an actual checksummed V4 schema via the private V5 path.
+	if err := verifyInstalledMetadataCatalogV5(ctx, admin, schema); err == nil {
+		t.Fatal("V5 attestation accepted V4")
+	}
+	if err := migrateMetadataSchemaV5(ctx, admin, schema); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := admin.BeginTx(ctx, nil)
-	if err != nil {
+	if err := migrateMetadataSchemaV5(ctx, admin, schema); err != nil {
+		t.Fatalf("V5 re-entry: %v", err)
+	}
+	if err := verifyInstalledMetadataCatalogV5(ctx, admin, schema); err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "SET LOCAL search_path TO " + schema + ", pg_catalog, pg_temp"); err != nil {
-		t.Fatal(err)
+	if err := VerifyInstalledCatalogInSchema(ctx, admin, schema); err == nil {
+		t.Fatal("V4 verifier accepted V5")
 	}
-	if _, err := tx.ExecContext(ctx, string(source)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
+	if err := MigrateInSchema(ctx, admin, schema); err == nil {
+		t.Fatal("V4 migration accepted future version")
 	}
 	table := schema + ".metadata_decision_records"
 	for _, role := range []string{roleA, roleB} {
 		exec("GRANT USAGE ON SCHEMA " + schema + " TO " + role)
 		exec("GRANT SELECT ON " + schema + ".decision_tenant_logins TO " + role)
 		exec("GRANT SELECT, INSERT ON " + table + " TO " + role)
+		exec("GRANT SELECT, INSERT ON " + schema + ".decision_records TO " + role)
+		exec("GRANT INSERT ON " + schema + ".outbox_events TO " + role)
 	}
 	exec("GRANT USAGE ON SCHEMA " + schema + " TO " + dispatcher)
 	exec("GRANT SELECT ON " + schema + ".decision_tenant_logins TO " + dispatcher)
+	exec("GRANT SELECT ON " + schema + ".outbox_events TO " + dispatcher)
+	exec("GRANT UPDATE (attempts,available_at,last_error_code,lease_owner,lease_until,published_at) ON " + schema + ".outbox_events TO " + dispatcher)
 	otherTenant := "metadata-other"
 	exec("INSERT INTO " + schema + ".decision_tenant_logins(login_role, tenant_id, login_kind) VALUES ($1,$2,'application'),($3,$4,'application'),($5,NULL,'dispatcher')", roleA, r.TenantID, roleB, otherTenant, dispatcher)
 	open := func(role string) (*sql.DB, runtimeLoginBinding) {
@@ -345,9 +348,9 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 	}
 
 	// Verify privileges on real authenticated sessions, not role names alone.
-	auditA := func() error { return verifyMetadataCandidateRole(ctx, dbA, schema, RuntimeRoleApplication, pinA) }
-	auditB := func() error { return verifyMetadataCandidateRole(ctx, dbB, schema, RuntimeRoleApplication, pinB) }
-	auditD := func() error { return verifyMetadataCandidateRole(ctx, dbD, schema, RuntimeRoleDispatcher, pinD) }
+	auditA := func() error { return verifyMetadataRuntimeRoleV5(ctx, dbA, schema, RuntimeRoleApplication, pinA) }
+	auditB := func() error { return verifyMetadataRuntimeRoleV5(ctx, dbB, schema, RuntimeRoleApplication, pinB) }
+	auditD := func() error { return verifyMetadataRuntimeRoleV5(ctx, dbD, schema, RuntimeRoleDispatcher, pinD) }
 	for _, audit := range []func() error{auditA, auditB, auditD} {
 		if err := audit(); err != nil {
 			t.Fatalf("baseline metadata role audit: %v", err)
@@ -370,6 +373,22 @@ func TestMetadataPostgresCandidateDraftTransaction(t *testing.T) {
 		if err := drift.audit(); err != nil {
 			t.Fatalf("restored metadata role rejected: %v", err)
 		}
+	}
+	// V5 history is independent of the catalog shape; reject checksum drift.
+	var checksum string
+	if err := admin.QueryRowContext(ctx, "SELECT checksum FROM "+schema+".schema_migrations WHERE version=5 AND name='0005_metadata_decision_records.sql'").Scan(&checksum); err != nil || !digestRe.MatchString(checksum) {
+		t.Fatalf("missing checksummed V5 history: %v", err)
+	}
+	exec("UPDATE "+schema+".schema_migrations SET checksum=repeat('0',64) WHERE version=5")
+	if err := verifyInstalledMetadataCatalogV5(ctx, admin, schema); !errors.Is(err, ErrCatalogDrift) {
+		t.Fatalf("V5 attestor accepted history drift: %v", err)
+	}
+	if err := migrateMetadataSchemaV5(ctx, admin, schema); err == nil {
+		t.Fatal("V5 migration accepted history drift")
+	}
+	exec("UPDATE "+schema+".schema_migrations SET checksum=$1 WHERE version=5", checksum)
+	if err := verifyInstalledMetadataCatalogV5(ctx, admin, schema); err != nil {
+		t.Fatal(err)
 	}
 	// Legacy outbox must remain untouched by metadata transactions.
 	if err := admin.QueryRowContext(ctx, "SELECT count(*) FROM "+schema+".outbox_events").Scan(&count); err != nil || count != 0 {

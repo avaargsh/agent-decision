@@ -25,9 +25,19 @@ func verifyMetadataCandidateRole(ctx context.Context, db *sql.DB, schema string,
 	if err := verifyRuntimeLoginKindTx(ctx, tx, string(role)); err != nil {
 		return err
 	}
+	if err := verifyMetadataCandidateACLTx(ctx, tx, schema, role); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: finish metadata role audit: %v", ErrCatalogDrift, err)
+	}
+	return nil
+}
+
+func verifyMetadataCandidateACLTx(ctx context.Context, tx *sql.Tx, schema string, role RuntimeDatabaseRole) error {
 	want := role == RuntimeRoleApplication
 	var ok bool
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		WITH rel AS (
 			SELECT c.oid, c.relowner FROM pg_catalog.pg_class c
 			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -52,9 +62,6 @@ func verifyMetadataCandidateRole(ctx context.Context, db *sql.DB, schema string,
 	`, schema, want).Scan(&ok)
 	if err != nil || !ok {
 		return fmt.Errorf("%w: metadata effective table/column ACL: %v", ErrCatalogDrift, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%w: finish metadata role audit: %v", ErrCatalogDrift, err)
 	}
 	return nil
 }

@@ -84,3 +84,15 @@ Test two application logins and one dispatcher, including column-only grants,
 grant-option drift and missing required privileges. This helper is not the
 complete V4/V5 role audit; full allowlist integration and checksummed migration
 registration remain blocked until exact-head real PostgreSQL proof.
+
+## Registered V5 opt-in (unpublished)
+
+0005_metadata_decision_records.sql now lives in embedded migrations. The
+private migration and read-only attestation entrypoints share the existing
+transaction, advisory lock and exact checksummed history. Legacy V4 entrypoints
+remain unchanged in behavior and reject V5 as an unknown future version.
+V5 full role audit extends the existing allowlist and effective ACL proof in
+one transaction, rather than permitting the new table as an unreviewed grant.
+The existing real PostgreSQL test upgrades a V4 schema, re-enters V5,
+rejects V4 readers/migrators on V5 and detects V5 history corruption. No
+production CLI or service enables V5; deployment wiring remains HOLD.

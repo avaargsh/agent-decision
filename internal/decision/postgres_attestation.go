@@ -19,6 +19,15 @@ import (
 // catalog after the check. Do not use as a substitute for restricted roles,
 // authenticated provenance or continuous audit.
 func VerifyInstalledCatalogInSchema(ctx context.Context, db *sql.DB, schema string) error {
+	return verifyInstalledDecisionCatalog(ctx, db, schema, false)
+}
+
+// Private read-only companion for the explicitly selected V5 migration.
+func verifyInstalledMetadataCatalogV5(ctx context.Context, db *sql.DB, schema string) error {
+	return verifyInstalledDecisionCatalog(ctx, db, schema, true)
+}
+
+func verifyInstalledDecisionCatalog(ctx context.Context, db *sql.DB, schema string, metadataV5 bool) error {
 	if db == nil {
 		return ErrStoreUnavailable
 	}
@@ -42,7 +51,7 @@ func VerifyInstalledCatalogInSchema(ctx context.Context, db *sql.DB, schema stri
 		return fmt.Errorf("%w: inaccessible or mismatched attestation schema %q", ErrCatalogDrift, schema)
 	}
 
-	// All four approved migration versions must exist in a contiguous,
+	// All explicitly approved migration versions must exist in a contiguous,
 	// exact-name, exact-SHA256 history. A missing or future version fails
 	// closed; this path never creates/repairs schema_migrations.
 	approved := []string{
@@ -50,6 +59,9 @@ func VerifyInstalledCatalogInSchema(ctx context.Context, db *sql.DB, schema stri
 		"0002_decision_outbox.sql",
 		"0003_append_only_truncate_guards.sql",
 		"0004_tenant_row_level_security.sql",
+	}
+	if metadataV5 {
+		approved = append(approved, "0005_metadata_decision_records.sql")
 	}
 	expectedDigests := make([]string, len(approved))
 	for i, name := range approved {
@@ -93,6 +105,11 @@ func VerifyInstalledCatalogInSchema(ctx context.Context, db *sql.DB, schema stri
 	}
 	if err := verifyDecisionCatalogReadOnly(ctx, tx); err != nil {
 		return err
+	}
+	if metadataV5 {
+		if err := verifyMetadataCandidateCatalogShape(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: complete read-only attestation: %v", ErrCatalogDrift, err)
