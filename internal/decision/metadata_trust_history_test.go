@@ -477,7 +477,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=db.ExecContext(ctx,"DELETE FROM "+table+" WHERE revision=3");err!=nil { t.Fatal(err) }
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" ENABLE TRIGGER metadata_trust_no_delete");err!=nil { t.Fatal(err) }
 	if _,_,err:=checkReader.recover(ctx,reopened);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("rollback behind independent checkpoint accepted") }
-	if wire,created,err:=currentSigner.commit(ctx,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("rollback released receipt") }
+	if wire,created,err:=checkpointSignerCommitForTest(ctx,currentSigner,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("rollback released receipt") }
 	if _,_,err:=reopened.load(ctx,second);err!=nil { t.Fatalf("older valid prefix rejected: %v",err) }
 	// Same-index payload substitution must fail even with a valid prefix.
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_update");err!=nil { t.Fatal(err) }
