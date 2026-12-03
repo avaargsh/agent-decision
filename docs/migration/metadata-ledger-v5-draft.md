@@ -191,3 +191,16 @@ loads the checkpoint. Tests add ACL drift, cross-issuer denial and restoration.
 Owner credentials remain only for DDL and explicit corruption injection.
 This does not register V6, attest exact policy/constraint expressions or
 all other schema privileges, or provide durable external checkpoint custody.
+
+## Trust history exact catalog candidate
+
+Check both candidate relations in the same authenticated read/append
+transaction: reviewed columns and types, ownership, primary key shape,
+constraint counts and eight exact CHECK predicates, three exact RLS policies,
+PUBLIC table/column ACL denial, all three append-only triggers and the shared
+V1 mutation handler. Nine actual DDL weaken/restore cases exercise the reader
+path. Restore triggers before simulating missing history or payload corruption
+checks so catalog and hash-chain denial are tested independently. PostgreSQL
+16 exact deparser values still need current-head execution. This is not full
+schema role allowlisting, registered V6 migration, an atomic privileged DDL
+fence or externally durable checkpoint custody.

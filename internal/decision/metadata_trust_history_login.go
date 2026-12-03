@@ -17,6 +17,7 @@ const (
 // V6 schema or external routine/role attestation.
 func (s *metadataTrustHistoryStore) verifyTrustLoginTx(ctx context.Context,tx *sql.Tx) error {
 	if err:=verifyRuntimeTransactionIdentity(ctx,tx,s.schema,&s.binding);err!=nil { return err }
+	if err:=verifyMetadataTrustCatalog(ctx,tx);err!=nil { return err }
 	var bound bool
 	err:=tx.QueryRowContext(ctx,"SELECT EXISTS (SELECT 1 FROM "+s.schema+".metadata_receipt_trust_logins WHERE login_role=SESSION_USER AND tenant_id=$1 AND issuer=$2 AND login_kind=$3)",s.tenant,s.issuer,string(s.kind)).Scan(&bound)
 	if err!=nil || !bound { return fmt.Errorf("%w: trust LOGIN scope mismatch",ErrCatalogDrift) }

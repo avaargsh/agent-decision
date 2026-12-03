@@ -145,6 +145,29 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,_,err:=s.load(ctx,third);!errors.Is(err,ErrCatalogDrift) { t.Fatal("publisher column ACL drift accepted") }
 	exec("REVOKE UPDATE (payload) ON "+table+" FROM "+pubRole)
 	if _,_,err:=reopened.load(ctx,third);err!=nil { t.Fatalf("restored reader: %v",err) }
+
+	// Exercise actual DDL drift through the same read transaction used by
+	// the restricted store, not just an owner-only diagnostic.
+	mapping:=schema+".metadata_receipt_trust_logins"
+	constraint:="metadata_receipt_trust_history_revision_check"
+	insertPredicate:="EXISTS (SELECT 1 FROM "+mapping+" AS login WHERE login.login_role=SESSION_USER AND login.login_kind='publisher' AND login.tenant_id=metadata_receipt_trust_history.tenant_id AND login.issuer=metadata_receipt_trust_history.issuer)"
+	selectPredicate:="EXISTS (SELECT 1 FROM "+mapping+" AS login WHERE login.login_role=SESSION_USER AND login.tenant_id=metadata_receipt_trust_history.tenant_id AND login.issuer=metadata_receipt_trust_history.issuer)"
+	for _,drift:=range []struct{ weaken,restore []string }{
+		{[]string{"ALTER TABLE "+table+" NO FORCE ROW LEVEL SECURITY"},[]string{"ALTER TABLE "+table+" FORCE ROW LEVEL SECURITY"}},
+		{[]string{"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_delete"},[]string{"ALTER TABLE "+table+" ENABLE TRIGGER metadata_trust_no_delete"}},
+		{[]string{"ALTER TABLE "+table+" DROP CONSTRAINT "+constraint,"ALTER TABLE "+table+" ADD CONSTRAINT "+constraint+" CHECK(true)"},[]string{"ALTER TABLE "+table+" DROP CONSTRAINT "+constraint,"ALTER TABLE "+table+" ADD CONSTRAINT "+constraint+" CHECK(revision BETWEEN 1 AND 256)"}},
+		{[]string{"ALTER POLICY metadata_trust_login_self ON "+mapping+" USING (true)"},[]string{"ALTER POLICY metadata_trust_login_self ON "+mapping+" USING (login_role=SESSION_USER)"}},
+		{[]string{"ALTER POLICY metadata_trust_history_select ON "+table+" USING (true)"},[]string{"ALTER POLICY metadata_trust_history_select ON "+table+" USING ("+selectPredicate+")"}},
+		{[]string{"ALTER POLICY metadata_trust_history_insert ON "+table+" WITH CHECK (true)"},[]string{"ALTER POLICY metadata_trust_history_insert ON "+table+" WITH CHECK ("+insertPredicate+")"}},
+		{[]string{"GRANT SELECT (payload) ON "+table+" TO PUBLIC"},[]string{"REVOKE SELECT (payload) ON "+table+" FROM PUBLIC"}},
+		{[]string{"ALTER TABLE "+mapping+" ADD COLUMN extra text"},[]string{"ALTER TABLE "+mapping+" DROP COLUMN extra"}},
+		{[]string{"CREATE OR REPLACE FUNCTION "+schema+".reject_decision_record_mutation() RETURNS trigger LANGUAGE plpgsql AS $trust_handler$ BEGIN RETURN NEW; END; $trust_handler$"},[]string{"CREATE OR REPLACE FUNCTION "+schema+".reject_decision_record_mutation() RETURNS trigger LANGUAGE plpgsql AS $trust_handler$\nBEGIN\n    RAISE EXCEPTION 'decision_records are append-only';\nEND;\n$trust_handler$"}},
+	} {
+		for _,q:=range drift.weaken { exec(q) }
+		if _,_,err:=reopened.load(ctx,third);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("trust catalog drift accepted: %v: %v",drift.weaken,err) }
+		for _,q:=range drift.restore { exec(q) }
+		if _,_,err:=reopened.load(ctx,third);err!=nil { t.Fatalf("restored catalog rejected: %v: %v",drift.restore,err) }
+	}
 	for _,q:=range []string{"UPDATE "+table+" SET payload=payload","DELETE FROM "+table,"TRUNCATE "+table} {
 		if _,err:=db.ExecContext(ctx,q);err==nil { t.Fatalf("history mutation accepted: %s",q) }
 	}
@@ -152,11 +175,12 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	// The externally retained checkpoint detects the missing committed tail.
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_delete");err!=nil { t.Fatal(err) }
 	if _,err:=db.ExecContext(ctx,"DELETE FROM "+table+" WHERE revision=3");err!=nil { t.Fatal(err) }
-	if _,_,err:=reopened.load(ctx,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("rollback behind checkpoint accepted") }
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" ENABLE TRIGGER metadata_trust_no_delete");err!=nil { t.Fatal(err) }
+	if _,_,err:=reopened.load(ctx,third);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("rollback behind checkpoint accepted") }
 	if _,_,err:=reopened.load(ctx,second);err!=nil { t.Fatalf("older valid prefix rejected: %v",err) }
 	// Same-index payload substitution must fail even with a valid prefix.
 	if _,err:=db.ExecContext(ctx,"ALTER TABLE "+table+" DISABLE TRIGGER metadata_trust_no_update");err!=nil { t.Fatal(err) }
 	if _,err:=db.ExecContext(ctx,"UPDATE "+table+" SET payload=$1 WHERE revision=2",raw);err!=nil { t.Fatal(err) }
+	exec("ALTER TABLE "+table+" ENABLE TRIGGER metadata_trust_no_update")
 	if _,_,err:=reopened.load(ctx,second);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("tampered snapshot accepted") }
 }
