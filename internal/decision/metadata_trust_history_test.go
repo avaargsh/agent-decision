@@ -285,6 +285,26 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	service,err:=NewMetadataReceiptIssuer(ctx,issuerConfig)
 	if err!=nil { t.Fatalf("full receipt issuer assembly: %v",err) }
 	if err:=service.Ready(ctx);err!=nil { t.Fatalf("assembled receipt issuer readiness: %v",err) }
+	decisionFence,err:=service.acquireDecisionCatalogFence(ctx)
+	if err!=nil { t.Fatalf("acquire Decision shared migration fence: %v",err) }
+	var migrationLock bool
+	if err:=admin.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71004,1)").Scan(&migrationLock);err!=nil || migrationLock {
+		t.Fatalf("Decision migration acquired exclusive lock during receipt fence: %v",err)
+	}
+	_ = decisionFence.Rollback()
+	if err:=admin.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71004,1)").Scan(&migrationLock);err!=nil || !migrationLock {
+		t.Fatalf("Decision migration lock remained blocked after receipt fence: %v",err)
+	}
+	checkpointFence,_,_,err:=gate.checkpoint.acquireFence(ctx,gate.history)
+	if err!=nil { t.Fatalf("acquire Checkpoint shared migration fence: %v",err) }
+	var checkpointMigrationLock bool
+	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71003,1)").Scan(&checkpointMigrationLock);err!=nil || checkpointMigrationLock {
+		t.Fatalf("Checkpoint migration acquired exclusive lock during receipt fence: %v",err)
+	}
+	_ = checkpointFence.Rollback()
+	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71003,1)").Scan(&checkpointMigrationLock);err!=nil || !checkpointMigrationLock {
+		t.Fatalf("Checkpoint migration lock remained blocked after receipt fence: %v",err)
+	}
 	oldSigner,err:=gate.bindSigner(ctx,privateA)
 	if err!=nil { t.Fatal(err) }
 	first,err:=resolver.sealRecordCandidate(expected,now)
