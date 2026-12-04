@@ -192,6 +192,9 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	defer cpPool2.Close()
 	checkReader,crPool:=openCheck(checkRead,false)
 	defer crPool.Close()
+	checkExec("GRANT UPDATE ON anchor.checkpoint_schema_migrations TO "+checkRead)
+	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrCatalogDrift) { t.Fatal("checkpoint reader with migration ledger UPDATE accepted") }
+	checkExec("REVOKE UPDATE ON anchor.checkpoint_schema_migrations FROM "+checkRead)
 	var scopeLock int64
 	if err:=checkAdmin.QueryRowContext(ctx,"SELECT pg_catalog.hashtextextended(pg_catalog.json_build_array($1::text,$2::text)::text,0)","tenant-a","decision").Scan(&scopeLock);err!=nil { t.Fatal(err) }
 	// A raw publisher INSERT must take the trigger-enforced exclusive lock,
