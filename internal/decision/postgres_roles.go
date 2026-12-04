@@ -248,7 +248,7 @@ func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema st
 			JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 			WHERE ns.nspname = $1
 			  AND NOT (
-			    ($4::boolean AND rel.relname IN ('receipt_checkpoints','receipt_checkpoint_logins'))
+			    ($4::boolean AND rel.relname IN ('checkpoint_schema_migrations','receipt_checkpoints','receipt_checkpoint_logins'))
 			    OR (NOT $4::boolean AND $3::boolean AND rel.relname IN ('metadata_receipt_trust_history','metadata_receipt_trust_logins'))
 			    OR (NOT $4::boolean AND NOT $3::boolean AND (
 			      rel.relname IN ('schema_migrations','decision_tenant_logins','decision_records','outbox_events')
