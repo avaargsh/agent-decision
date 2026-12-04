@@ -356,3 +356,13 @@ pins only: they do not prove distinct hosts, clusters, cloud accounts, TLS
 identities, backup custody or administrator boundaries. Deployment must
 provision and independently verify those controls. No Kubernetes manifest,
 production endpoint, service startup or release enablement is included.
+
+
+Checkpoint V1 migration history is itself append-only: UPDATE, DELETE and
+TRUNCATE are rejected by dedicated triggers, and the read-only attestor verifies
+all three enabled trigger definitions, exact CHECK constraints, primary-key
+index, table shape, and the absence of PUBLIC CREATE on the dedicated schema.
+It also rejects unexpected application relations or routines in that schema.
+The V1 SQL is still pre-release draft material; its checksum may be finalized
+before any production installation. Once installed in an environment, a changed
+migration checksum is drift and is never auto-repaired.
