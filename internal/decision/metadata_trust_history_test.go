@@ -250,11 +250,14 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,_,err:=checkReader.recover(ctx,s);!errors.Is(err,ErrAuthorityRejected) { t.Fatal("missing independent checkpoint accepted") }
 	if err:=checkpoint.confirm(ctx,s,metadataTrustAnchor{},genesis);err!=nil { t.Fatal(err) }
 	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=genesis { t.Fatalf("confirmed genesis recovery: %v",err) }
-	oldSigner,err:=gate.bindSigner(ctx,privateA)
+	issuer,err:=newMetadataReceiptIssuer(ledger,resolver,gate,privateA)
 	if err!=nil { t.Fatal(err) }
 	now:=time.Now().UTC().Truncate(time.Microsecond)
-	oldWire,created,err:=checkpointSignerCommitForTest(ctx,oldSigner,ledger,resolver,expected,now)
-	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("checkpoint-bound first commit: %v",err) }
+	var oldWire []byte
+	created,err:=issuer.issueResolved(ctx,expected,now,func(value []byte)error{oldWire=bytes.Clone(value);return nil})
+	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("receipt issuer first commit: %v",err) }
+	oldSigner,err:=gate.bindSigner(ctx,privateA)
+	if err!=nil { t.Fatal(err) }
 	first,err:=resolver.sealRecordCandidate(expected,now)
 	if err!=nil { t.Fatal(err) }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);err!=nil { t.Fatalf("checkpoint-bound verify: %v",err) }
