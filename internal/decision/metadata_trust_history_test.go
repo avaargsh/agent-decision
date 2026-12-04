@@ -267,7 +267,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("receipt issuer first commit: %v",err) }
 	decisionServerPin,checkpointServerPin:=strings.Repeat("d",64),strings.Repeat("e",64)
 	outboundTLS:=AuthorityTLS{Roots:x509.NewCertPool(),Certificate:tls.Certificate{Certificate:[][]byte{[]byte("test-only certificate bytes")},PrivateKey:privateA}}
-	service,err:=NewMetadataReceiptIssuer(ctx,MetadataReceiptIssuerConfig{
+	issuerConfig:=MetadataReceiptIssuerConfig{
 		TenantID:"tenant-a",Issuer:"decision",DecisionSchema:schema,CheckpointSchema:checkSchema,
 		ApplicationDB:&PinnedPostgres{db:appDB,serverCertSHA256:decisionServerPin,verified:true},
 		HistoryReaderDB:&PinnedPostgres{db:reader,serverCertSHA256:decisionServerPin,verified:true},
@@ -275,8 +275,10 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 		CheckpointReaderDB:&PinnedPostgres{db:crPool,serverCertSHA256:checkpointServerPin,verified:true},
 		Runtime:AuthorityEndpoint{Origin:"https://runtime.example",SPIFFEID:"spiffe://example.org/runtime/metadata"},
 		ACP:AuthorityEndpoint{Origin:"https://acp.example",SPIFFEID:"spiffe://example.org/acp/metadata"},
-		OutboundTLS:outboundTLS,Capability:p.Capability,ToolBindingDigest:p.ToolBindingDigest,SigningKey:privateA,
-	})
+		OutboundTLS:outboundTLS,Capability:p.Capability,ToolBindingDigest:p.ToolBindingDigest,
+		GenesisPublicKey:a,SigningKey:privateA,
+	}
+	service,err:=NewMetadataReceiptIssuer(ctx,issuerConfig)
 	if err!=nil { t.Fatalf("full receipt issuer assembly: %v",err) }
 	if err:=service.Ready(ctx);err!=nil { t.Fatalf("assembled receipt issuer readiness: %v",err) }
 	oldSigner,err:=gate.bindSigner(ctx,privateA)
@@ -315,6 +317,10 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	for err:=range confirmResults { if err==nil { confirmed++ } else if !errors.Is(err,ErrAuthorityRejected) { t.Fatal(err) } }
 	if confirmed!=1 { t.Fatalf("checkpoint CAS winners: %d",confirmed) }
 	if _,head,err:=checkReader.recover(ctx,s);err!=nil || head!=second { t.Fatalf("confirmed rotation recovery: %v",err) }
+	issuerConfig.SigningKey=privateB
+	rotatedService,err:=NewMetadataReceiptIssuer(ctx,issuerConfig)
+	if err!=nil { t.Fatalf("issuer did not recover after trust rotation from pinned genesis: %v",err) }
+	if err:=rotatedService.Ready(ctx);err!=nil { t.Fatalf("rotated issuer readiness: %v",err) }
 	if wire,created,err:=checkpointSignerCommitForTest(ctx,oldSigner,ledger,resolver,expected,now);!errors.Is(err,ErrAuthorityRejected) || created || wire!=nil { t.Fatal("old checkpoint signer released receipt") }
 	if err:=gate.verify(ctx,oldWire,resolver,expected,first);err!=nil { t.Fatalf("verify-only historical receipt rejected: %v",err) }
 	rotatedSigner,err:=gate.bindSigner(ctx,privateB)

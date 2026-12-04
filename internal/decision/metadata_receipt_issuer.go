@@ -13,6 +13,7 @@ import (
 // It does not authorize a protected effect or create an EngageGuard Permit.
 type metadataReceiptIssuer struct {
 	catalogAttestor *sql.DB
+	catalogAttestorBinding runtimeLoginBinding
 	store *PostgresStore
 	resolver *metadataCandidateResolver
 	gate *metadataCheckpointReceiptGate
@@ -65,25 +66,39 @@ func (s *metadataReceiptIssuer) issueResolved(ctx context.Context,expected metad
 	return signer.commitAndDeliver(ctx,s.store,s.resolver,expected,now.UTC().Truncate(time.Microsecond),deliver)
 }
 
-// IssueAndDeliver resolves both authorities immediately before issuance and
-// keeps the external checkpoint fence through the synchronous response write.
+func (s *metadataReceiptIssuer) verifyDeploymentCatalog(ctx context.Context) error {
+	if s==nil || ctx==nil || s.catalogAttestor==nil || s.store==nil || s.store.bound==nil ||
+		s.catalogAttestorBinding.Database=="" || s.catalogAttestorBinding.RoleName=="" || s.catalogAttestorBinding.RoleOID==0 {
+		return ErrCatalogDrift
+	}
+	binding,err:=inspectCatalogAttestorBinding(ctx,s.catalogAttestor,s.store.bound.schema)
+	if err!=nil || binding!=s.catalogAttestorBinding { return ErrCatalogDrift }
+	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,s.catalogAttestor,s.store.bound.schema);err!=nil { return err }
+	if err:=verifyMetadataRuntimeRoleV5(ctx,s.store.db,s.store.bound.schema,RuntimeRoleApplication,s.store.bound.login);err!=nil { return err }
+	if err:=VerifyInstalledMetadataCheckpointV1(ctx,s.gate.checkpoint.db,s.gate.checkpoint.schema,s.gate.checkpoint.binding.Database,s.gate.history.binding.Database);err!=nil { return err }
+	return nil
+}
+
+// IssueAndDeliver re-attests the deployment and both live authorities for
+// every request, then keeps the external checkpoint fence through the
+// synchronous response write.
 func (s *metadataReceiptIssuer) IssueAndDeliver(ctx context.Context,runID,invocationID string,deliver func([]byte,bool)error)(bool,error) {
 	if s==nil || ctx==nil || deliver==nil { return false,ErrAuthorityRejected }
+	ctx,cancel:=context.WithTimeout(ctx,30*time.Second)
+	defer cancel()
+	if err:=s.verifyDeploymentCatalog(ctx);err!=nil { return false,err }
 	expected,err:=s.resolver.resolve(ctx,runID,invocationID)
 	if err!=nil { return false,err }
 	return s.issueResolved(ctx,expected,time.Now().UTC(),deliver)
 }
 
-// Ready performs a fresh read-only V6 catalog/role audit and confirms that the
+// Ready performs a fresh read-only catalog/role audit and confirms that the
 // currently checkpointed trust snapshot still authorizes this signing key.
 func (s *metadataReceiptIssuer) Ready(ctx context.Context) error {
 	if s==nil || ctx==nil { return ErrAuthorityRejected }
-	ctx,cancel:=context.WithTimeout(ctx,15*time.Second)
+	ctx,cancel:=context.WithTimeout(ctx,30*time.Second)
 	defer cancel()
-	if s.catalogAttestor==nil { return ErrCatalogDrift }
-	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,s.catalogAttestor,s.store.bound.schema);err!=nil { return err }
-	if err:=verifyMetadataRuntimeRoleV5(ctx,s.store.db,s.store.bound.schema,RuntimeRoleApplication,s.store.bound.login);err!=nil { return err }
-	if err:=VerifyInstalledMetadataCheckpointV1(ctx,s.gate.checkpoint.db,s.gate.checkpoint.schema,s.gate.checkpoint.binding.Database,s.gate.history.binding.Database);err!=nil { return err }
+	if err:=s.verifyDeploymentCatalog(ctx);err!=nil { return err }
 	_,err:=s.gate.bindSigner(ctx,s.key)
 	return err
 }

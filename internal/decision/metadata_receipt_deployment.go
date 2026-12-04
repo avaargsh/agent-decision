@@ -1,6 +1,7 @@
 package decision
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
@@ -25,6 +26,7 @@ type MetadataReceiptIssuerConfig struct {
 	OutboundTLS AuthorityTLS
 	Capability CapabilityRef
 	ToolBindingDigest string
+	GenesisPublicKey ed25519.PublicKey
 	SigningKey ed25519.PrivateKey
 }
 
@@ -146,7 +148,7 @@ func VerifyMetadataReceiptDeploymentCatalog(ctx context.Context,db *sql.DB,schem
 func NewMetadataReceiptIssuer(ctx context.Context,cfg MetadataReceiptIssuerConfig)(*MetadataReceiptIssuer,error) {
 	if ctx==nil || !nameRe.MatchString(cfg.TenantID) || !nameRe.MatchString(cfg.Issuer) ||
 		!validDecisionSchema(cfg.DecisionSchema) || !validDecisionSchema(cfg.CheckpointSchema) ||
-		len(cfg.SigningKey)!=ed25519.PrivateKeySize {
+		len(cfg.SigningKey)!=ed25519.PrivateKeySize || len(cfg.GenesisPublicKey)!=ed25519.PublicKeySize {
 		return nil,ErrAuthorityRejected
 	}
 	if err:=validatePinnedMetadataReceiptDatabaseSet(cfg.ApplicationDB,cfg.HistoryReaderDB,cfg.CatalogAttestorDB,cfg.CheckpointReaderDB);err!=nil { return nil,err }
@@ -170,8 +172,7 @@ func NewMetadataReceiptIssuer(ctx context.Context,cfg MetadataReceiptIssuerConfi
 	if err:=verifyMetadataRuntimeRoleV5(ctx,cfg.ApplicationDB.db,cfg.DecisionSchema,RuntimeRoleApplication,appBinding);err!=nil { return nil,err }
 	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,cfg.CatalogAttestorDB.db,cfg.DecisionSchema);err!=nil { return nil,err }
 	if err:=VerifyInstalledMetadataCheckpointV1(ctx,cfg.CheckpointReaderDB.db,cfg.CheckpointSchema,checkpointBinding.Database,historyBinding.Database);err!=nil { return nil,err }
-	public:=cfg.SigningKey.Public().(ed25519.PublicKey)
-	trust,err:=newMetadataReceiptTrust(cfg.TenantID,cfg.Issuer,[]metadataReceiptKey{{public:public,state:metadataReceiptActive}})
+	trust,err:=newMetadataReceiptTrust(cfg.TenantID,cfg.Issuer,[]metadataReceiptKey{{public:bytes.Clone(cfg.GenesisPublicKey),state:metadataReceiptActive}})
 	if err!=nil { return nil,err }
 	_,genesis,err:=encodeMetadataTrustSnapshot(trust,1,"")
 	if err!=nil { return nil,err }
