@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -64,11 +66,12 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if _,err:=db.ExecContext(ctx,"CREATE SCHEMA "+schema);err!=nil { t.Fatal(err) }
 	pubRole,readRole,foreignRole:=schema+"_p",schema+"_r",schema+"_f"
 	appRole:=schema+"_app"
+	attestorRole:=schema+"_catalog_attestor"
 	barrierSchema:=schema+"_barrier"
 	defer func(){
 		_,_=db.Exec("DROP SCHEMA IF EXISTS "+barrierSchema+" CASCADE")
 		_,_=db.Exec("DROP SCHEMA "+schema+" CASCADE")
-		for _,role:=range []string{pubRole,readRole,foreignRole,appRole} {
+		for _,role:=range []string{pubRole,readRole,foreignRole,appRole,attestorRole} {
 			_,_=db.Exec("DROP OWNED BY "+role)
 			_,_=db.Exec("DROP ROLE "+role)
 		}
@@ -81,6 +84,9 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err:=verifyInstalledMetadataCatalogV5(ctx,db,schema);!errors.Is(err,ErrCatalogDrift) { t.Fatal("V5 attestor accepted V6") }
 	if err:=migrateMetadataSchemaV5(ctx,db,schema);err==nil { t.Fatal("V5 migrator accepted V6") }
 	exec:=func(q string,args ...any) { t.Helper();if _,err:=db.ExecContext(ctx,q,args...);err!=nil { t.Fatal(err) } }
+	exec("CREATE ROLE "+attestorRole+" LOGIN PASSWORD 'ephemeral_"+attestorRole+"'")
+	exec("GRANT USAGE ON SCHEMA "+schema+" TO "+attestorRole)
+	exec("GRANT SELECT ON "+schema+".schema_migrations TO "+attestorRole)
 	for _,item:=range []struct{role,tenant,issuer,kind string}{
 		{pubRole,"tenant-a","decision","publisher"},
 		{readRole,"tenant-a","decision","reader"},
@@ -219,6 +225,8 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	exec("INSERT INTO "+schema+".decision_tenant_logins(login_role,tenant_id,login_kind) VALUES ($1,$2,'application')",appRole,"tenant-a")
 	appDB,appPin:=open(appRole)
 	defer appDB.Close()
+	attestorDB,attestorPin:=open(attestorRole)
+	defer attestorDB.Close()
 	ledger,err:=newBoundPostgresStore(appDB,schema,"tenant-a",appPin)
 	if err!=nil { t.Fatal(err) }
 	p := metadataPlanFixture()
@@ -257,6 +265,20 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	var oldWire []byte
 	created,err:=issuer.issueResolved(ctx,expected,now,func(value []byte,_ bool)error{oldWire=bytes.Clone(value);return nil})
 	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("receipt issuer first commit: %v",err) }
+	decisionServerPin,checkpointServerPin:=strings.Repeat("d",64),strings.Repeat("e",64)
+	outboundTLS:=AuthorityTLS{Roots:x509.NewCertPool(),Certificate:tls.Certificate{Certificate:[][]byte{[]byte("test-only certificate bytes")},PrivateKey:privateA}}
+	service,err:=NewMetadataReceiptIssuer(ctx,MetadataReceiptIssuerConfig{
+		TenantID:"tenant-a",Issuer:"decision",DecisionSchema:schema,CheckpointSchema:checkSchema,
+		ApplicationDB:&PinnedPostgres{db:appDB,serverCertSHA256:decisionServerPin,verified:true},
+		HistoryReaderDB:&PinnedPostgres{db:reader,serverCertSHA256:decisionServerPin,verified:true},
+		CatalogAttestorDB:&PinnedPostgres{db:attestorDB,serverCertSHA256:decisionServerPin,verified:true},
+		CheckpointReaderDB:&PinnedPostgres{db:crPool,serverCertSHA256:checkpointServerPin,verified:true},
+		Runtime:AuthorityEndpoint{Origin:"https://runtime.example",SPIFFEID:"spiffe://example.org/runtime/metadata"},
+		ACP:AuthorityEndpoint{Origin:"https://acp.example",SPIFFEID:"spiffe://example.org/acp/metadata"},
+		OutboundTLS:outboundTLS,Capability:p.Capability,ToolBindingDigest:p.ToolBindingDigest,SigningKey:privateA,
+	})
+	if err!=nil { t.Fatalf("full receipt issuer assembly: %v",err) }
+	if err:=service.Ready(ctx);err!=nil { t.Fatalf("assembled receipt issuer readiness: %v",err) }
 	oldSigner,err:=gate.bindSigner(ctx,privateA)
 	if err!=nil { t.Fatal(err) }
 	first,err:=resolver.sealRecordCandidate(expected,now)
