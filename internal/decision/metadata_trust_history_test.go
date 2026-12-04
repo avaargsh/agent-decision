@@ -19,7 +19,7 @@ import (
 
 func checkpointSignerCommitForTest(ctx context.Context,signer *metadataCheckpointSigner,store *PostgresStore,resolver *metadataCandidateResolver,expected metadataResolvedCandidate,now time.Time)([]byte,bool,error) {
 	var wire []byte
-	created,err:=signer.commitAndDeliver(ctx,store,resolver,expected,now,func(value []byte)error{wire=bytes.Clone(value);return nil})
+	created,err:=signer.commitAndDeliver(ctx,store,resolver,expected,now,func(value []byte,_ bool)error{wire=bytes.Clone(value);return nil})
 	return wire,created,err
 }
 
@@ -254,7 +254,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	if err!=nil { t.Fatal(err) }
 	now:=time.Now().UTC().Truncate(time.Microsecond)
 	var oldWire []byte
-	created,err:=issuer.issueResolved(ctx,expected,now,func(value []byte)error{oldWire=bytes.Clone(value);return nil})
+	created,err:=issuer.issueResolved(ctx,expected,now,func(value []byte,_ bool)error{oldWire=bytes.Clone(value);return nil})
 	if err!=nil || !created || len(oldWire)==0 { t.Fatalf("receipt issuer first commit: %v",err) }
 	oldSigner,err:=gate.bindSigner(ctx,privateA)
 	if err!=nil { t.Fatal(err) }

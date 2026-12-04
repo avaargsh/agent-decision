@@ -52,7 +52,7 @@ func newMetadataReceiptIssuer(store *PostgresStore,resolver *metadataCandidateRe
 // callback runs while the independent checkpoint shared lock is held. It must
 // write the receipt response before returning and must never queue it for
 // later delivery.
-func (s *metadataReceiptIssuer) issueResolved(ctx context.Context,expected metadataResolvedCandidate,now time.Time,deliver func([]byte)error)(bool,error) {
+func (s *metadataReceiptIssuer) issueResolved(ctx context.Context,expected metadataResolvedCandidate,now time.Time,deliver func([]byte,bool)error)(bool,error) {
 	if s==nil || ctx==nil || deliver==nil || now.IsZero() ||
 		expected.Runtime.TenantID!=s.gate.history.tenant ||
 		!expected.Runtime.valid(expected.Runtime.TenantID,expected.Runtime.RunID,expected.Runtime.InvocationID) {
@@ -65,7 +65,7 @@ func (s *metadataReceiptIssuer) issueResolved(ctx context.Context,expected metad
 
 // IssueAndDeliver resolves both authorities immediately before issuance and
 // keeps the external checkpoint fence through the synchronous response write.
-func (s *metadataReceiptIssuer) IssueAndDeliver(ctx context.Context,runID,invocationID string,deliver func([]byte)error)(bool,error) {
+func (s *metadataReceiptIssuer) IssueAndDeliver(ctx context.Context,runID,invocationID string,deliver func([]byte,bool)error)(bool,error) {
 	if s==nil || ctx==nil || deliver==nil { return false,ErrAuthorityRejected }
 	expected,err:=s.resolver.resolve(ctx,runID,invocationID)
 	if err!=nil { return false,err }
@@ -83,3 +83,7 @@ func (s *metadataReceiptIssuer) Ready(ctx context.Context) error {
 	_,err:=s.gate.bindSigner(ctx,s.key)
 	return err
 }
+
+// MetadataReceiptIssuer exposes the checkpoint-gated issuer to transport adapters.
+// Construction remains deployment-controlled; callers cannot supply trust state.
+type MetadataReceiptIssuer = metadataReceiptIssuer

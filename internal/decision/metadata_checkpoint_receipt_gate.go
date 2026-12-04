@@ -47,7 +47,7 @@ func (g *metadataCheckpointReceiptGate) bindSigner(ctx context.Context,key ed255
 // The callback MUST perform the irreversible response write synchronously;
 // it must not retain the bytes for delivery after returning. A failed callback
 // may leave a committed row; a fresh signer can safely replay it idempotently.
-func (s *metadataCheckpointSigner) commitAndDeliver(ctx context.Context,store *PostgresStore,resolver *metadataCandidateResolver,expected metadataResolvedCandidate,now time.Time,deliver func([]byte)error)(bool,error) {
+func (s *metadataCheckpointSigner) commitAndDeliver(ctx context.Context,store *PostgresStore,resolver *metadataCandidateResolver,expected metadataResolvedCandidate,now time.Time,deliver func([]byte,bool)error)(bool,error) {
 	if s==nil || s.gate==nil || ctx==nil || store==nil || resolver==nil || deliver==nil {
 		return false,ErrAuthorityRejected
 	}
@@ -69,7 +69,7 @@ func (s *metadataCheckpointSigner) commitAndDeliver(ctx context.Context,store *P
 	if err!=nil { return false,err }
 	if historyHead!=head { return false,ErrAuthorityRejected }
 	if err:=ctx.Err();err!=nil { return false,err }
-	if err:=deliver(bytes.Clone(wire));err!=nil { return created,err }
+	if err:=deliver(bytes.Clone(wire),created);err!=nil { return created,err }
 	return created,nil
 }
 
