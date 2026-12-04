@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -234,7 +235,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	r.InputDigest = "sha256:" + acpHash(append([]byte("runtime-metadata-decision-input-v1\x00"), []byte(fixture)...))
 	acpObservation.InputDigest = r.InputDigest
 
-	resolver := &metadataCandidateResolver{runtime: &metadataRuntimeClient{tenant: r.TenantID}, capability: p.Capability, toolBinding: p.ToolBindingDigest}
+	resolver := &metadataCandidateResolver{runtime: &metadataRuntimeClient{tenant: r.TenantID, runtime: &authorityClient{origin: "https://runtime.example", client: &http.Client{}}}, acp: &authorityClient{origin: "https://acp.example", client: &http.Client{}}, capability: p.Capability, toolBinding: p.ToolBindingDigest}
 	boundACP, plan, err := resolver.bindACP(r, acpObservation)
 	if err != nil {
 		t.Fatal(err)

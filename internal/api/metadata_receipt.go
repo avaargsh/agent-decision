@@ -18,7 +18,7 @@ import (
 
 const maxMetadataReceiptBodyBytes = 16 << 10
 
-var metadataReceiptUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var metadataReceiptUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // MetadataReceiptIssuer is the narrow transport boundary. The delivery
 // callback executes inside the independent Checkpoint shared-lock transaction.
