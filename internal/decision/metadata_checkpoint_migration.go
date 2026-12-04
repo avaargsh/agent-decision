@@ -31,6 +31,20 @@ func pinCheckpointInstallation(ctx context.Context,tx *sql.Tx,schema,checkpointD
 	return nil
 }
 
+// InstallMetadataCheckpointV1 applies the independent Checkpoint V1 migration.
+// The database names are deployment configuration pins, not proof of physical
+// PostgreSQL cluster identity. The caller must use a dedicated owner credential.
+func InstallMetadataCheckpointV1(ctx context.Context, db *sql.DB, schema, checkpointDatabase, decisionDatabase string) error {
+	return migrateMetadataCheckpointV1(ctx, db, schema, checkpointDatabase, decisionDatabase)
+}
+
+// VerifyInstalledMetadataCheckpointV1 is a read-only, non-repairing deployment
+// attestation. Its caller should use a dedicated LOGIN with SELECT only on the
+// checkpoint migration ledger and USAGE on the selected schema.
+func VerifyInstalledMetadataCheckpointV1(ctx context.Context, db *sql.DB, schema, checkpointDatabase, decisionDatabase string) error {
+	return verifyInstalledMetadataCheckpointV1(ctx, db, schema, checkpointDatabase, decisionDatabase)
+}
+
 // V1 is an explicit fresh-install/re-entry path. Never create a schema,
 // adopt an unversioned installation or repair changed history automatically.
 func migrateMetadataCheckpointV1(ctx context.Context,db *sql.DB,schema,checkpointDB,decisionDB string) error {

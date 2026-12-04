@@ -336,3 +336,23 @@ must explicitly register a new version and a validated upgrade; there is no
 V1-to-V2 upgrade or automatic legacy adoption in this change. Database name
 pins are not physical infrastructure identity. No production CLI or HTTP
 route enabled.
+
+## Checkpoint install / attestation command
+
+The standalone `cmd/metadata-checkpoint` binary exposes two explicit modes:
+
+- `METADATA_CHECKPOINT_MODE=install`: use a dedicated installation owner
+  credential to apply or verify the independent V1 migration.
+- `METADATA_CHECKPOINT_MODE=attest`: use a separate restricted LOGIN with
+  SELECT only on `checkpoint_schema_migrations` and USAGE on the schema; this
+  mode is read-only and never repairs or migrates.
+
+Both modes require `METADATA_CHECKPOINT_DATABASE_URL`,
+`METADATA_CHECKPOINT_SCHEMA`, `METADATA_CHECKPOINT_DATABASE_NAME`, and
+`DECISION_DATABASE_NAME`. The command verifies that the connected database
+matches the Checkpoint name pin and rejects equal Checkpoint/Decision names.
+It does not print DSNs or underlying database errors. The names are configuration
+pins only: they do not prove distinct hosts, clusters, cloud accounts, TLS
+identities, backup custody or administrator boundaries. Deployment must
+provision and independently verify those controls. No Kubernetes manifest,
+production endpoint, service startup or release enablement is included.

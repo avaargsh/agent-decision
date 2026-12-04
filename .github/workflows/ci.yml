@@ -79,6 +79,13 @@ jobs:
           test -n "$DATABASE_URL"
           go test -race -count=1 -v -run '^TestMetadataCheckpointMigrationV1$' ./internal/decision | tee "$RUNNER_TEMP/checkpoint-v1.log"
           grep -Fq -- '--- PASS: TestMetadataCheckpointMigrationV1 ' "$RUNNER_TEMP/checkpoint-v1.log"
+      - name: Verify Checkpoint install and restricted attestation command
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v ./cmd/metadata-checkpoint | tee "$RUNNER_TEMP/checkpoint-command.log"
+          grep -Fq -- '--- PASS: TestRunRejectsIncompleteOrUnsafeConfiguration ' "$RUNNER_TEMP/checkpoint-command.log"
+          grep -Fq -- '--- PASS: TestCheckpointInstallAndRestrictedAttestationCommand ' "$RUNNER_TEMP/checkpoint-command.log"
       - name: Verify Metadata Receipt durable trust history candidate
         run: |
           set -euo pipefail
