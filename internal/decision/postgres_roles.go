@@ -110,6 +110,18 @@ func verifyTenantLoginMapping(ctx context.Context, db *sql.DB, schema, tenantID 
 }
 
 func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, role RuntimeDatabaseRole, binding *runtimeLoginBinding) error {
+	return verifyRuntimeDatabaseRoleVersion(ctx, db, schema, role, binding, false)
+}
+
+// V5 extends the existing full allowlist in the same read-only transaction.
+func verifyMetadataRuntimeRoleV5(ctx context.Context, db *sql.DB, schema string, role RuntimeDatabaseRole, binding runtimeLoginBinding) error {
+	if binding.Database == "" || binding.RoleName == "" || binding.RoleOID == 0 {
+		return ErrCatalogDrift
+	}
+	return verifyRuntimeDatabaseRoleVersion(ctx, db, schema, role, &binding, true)
+}
+
+func verifyRuntimeDatabaseRoleVersion(ctx context.Context, db *sql.DB, schema string, role RuntimeDatabaseRole, binding *runtimeLoginBinding, metadataV5 bool) error {
 	if db == nil {
 		return ErrStoreUnavailable
 	}
@@ -146,6 +158,16 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			{"decision_tenant_logins", "all", "", ""},
 			{"decision_records", "", "", ""},
 			{"outbox_events", "all", "", "attempts,available_at,last_error_code,lease_owner,lease_until,published_at"},
+		}
+	}
+	if metadataV5 {
+		if role == RuntimeRoleApplication {
+			policies = append(policies, policy{"metadata_decision_records", "all", "all", ""})
+		} else {
+			policies = append(policies, policy{"metadata_decision_records", "", "", ""})
+		}
+		if err := verifyMetadataCandidateACLTx(ctx, tx, schema, role); err != nil {
+			return err
 		}
 	}
 	for _, item := range policies {
@@ -193,6 +215,27 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			return fmt.Errorf("%w: unexpected effective table/column grants on %s", ErrCatalogDrift, item.table)
 		}
 	}
+	if err := verifyUnreviewedDatabaseAccessTx(ctx, tx, schema, metadataV5, false, false); err != nil {
+		return err
+	}
+
+	if err := verifyRuntimeLoginKindTx(ctx, tx, string(role)); err != nil {
+		return err
+	}
+
+	// Explicitly reject schema owners via owner-membership check above.
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: complete runtime role privilege check: %v", ErrCatalogDrift, err)
+	}
+	return nil
+}
+
+
+// Shared effective-access audit; the caller first verifies all allowed table
+// ACLs and the actual LOGIN. Trust roles have a disjoint two-table allowlist.
+// Existing application/dispatcher behavior is preserved, including denial
+// of any effective access to the trust relations.
+func verifyUnreviewedDatabaseAccessTx(ctx context.Context, tx *sql.Tx, schema string, metadataV5, trustOnly, checkpointOnly bool) error {
 	// An allowlisted table ACL alone is insufficient: a second table, view,
 	// foreign table, materialized view or sequence in the same schema could
 	// expose additional tenant data through an unintended grant. Check effective
@@ -204,7 +247,14 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			SELECT 1 FROM pg_catalog.pg_class AS rel
 			JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 			WHERE ns.nspname = $1
-			  AND rel.relname NOT IN ('schema_migrations', 'decision_tenant_logins', 'decision_records', 'outbox_events')
+			  AND NOT (
+			    ($4::boolean AND rel.relname IN ('checkpoint_schema_migrations','receipt_checkpoints','receipt_checkpoint_logins'))
+			    OR (NOT $4::boolean AND $3::boolean AND rel.relname IN ('metadata_receipt_trust_history','metadata_receipt_trust_logins'))
+			    OR (NOT $4::boolean AND NOT $3::boolean AND (
+			      rel.relname IN ('schema_migrations','decision_tenant_logins','decision_records','outbox_events')
+			      OR ($2::boolean AND rel.relname='metadata_decision_records')
+			    ))
+			  )
 			  AND CASE
 			    WHEN rel.relkind = 'S' THEN
 			      pg_catalog.has_sequence_privilege(current_user, rel.oid, 'USAGE')
@@ -230,7 +280,7 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 			    ELSE false
 			  END
 		)
-	`, schema).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
+	`, schema, metadataV5, trustOnly, checkpointOnly).Scan(&unreviewedAccess); err != nil || unreviewedAccess {
 		return fmt.Errorf("%w: unexpected effective access to unreviewed schema relation", ErrCatalogDrift)
 	}
 
@@ -346,17 +396,8 @@ func verifyRuntimeDatabaseRole(ctx context.Context, db *sql.DB, schema string, r
 		return fmt.Errorf("%w: effective access to an unreviewed external schema object", ErrCatalogDrift)
 	}
 
-	if err := verifyRuntimeLoginKindTx(ctx, tx, string(role)); err != nil {
-		return err
-	}
-
-	// Explicitly reject schema owners via owner-membership check above.
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%w: complete runtime role privilege check: %v", ErrCatalogDrift, err)
-	}
 	return nil
 }
-
 
 // verifyRuntimeTransactionIdentity verifies the actual backend of tx, not
 // a separate pool checkout. The role/ownership checks are shared with the

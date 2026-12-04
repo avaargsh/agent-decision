@@ -60,6 +60,44 @@ jobs:
           grep -Fq -- '--- PASS: TestIndependentEvidencePublicationBindsActualBytesAndSource ' "$RUNNER_TEMP/evidence-signature.log"
           go test -race -count=1 -v -run '^TestIndependentSourceRegistryLiveObservationAndRevocation$' ./internal/evidenceauthority | tee "$RUNNER_TEMP/evidence-source.log"
           grep -Fq -- '--- PASS: TestIndependentSourceRegistryLiveObservationAndRevocation ' "$RUNNER_TEMP/evidence-source.log"
+      - name: Verify Metadata Ledger real PostgreSQL candidate
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataPostgresCandidateDraftTransaction$' ./internal/decision | tee "$RUNNER_TEMP/metadata-ledger.log"
+          grep -Fq -- '--- PASS: TestMetadataPostgresCandidateDraftTransaction ' "$RUNNER_TEMP/metadata-ledger.log"
+      - name: Verify fresh V5 install and legacy upgrade with restricted attestor
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataMigrationV5FreshInstallAndLegacyUpgrade$' ./internal/decision | tee "$RUNNER_TEMP/metadata-v5-upgrade.log"
+          grep -Fq -- '--- PASS: TestMetadataMigrationV5FreshInstallAndLegacyUpgrade/fresh ' "$RUNNER_TEMP/metadata-v5-upgrade.log"
+          grep -Fq -- '--- PASS: TestMetadataMigrationV5FreshInstallAndLegacyUpgrade/upgrade ' "$RUNNER_TEMP/metadata-v5-upgrade.log"
+      - name: Verify independent Checkpoint V1 migration and restricted attestation
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataCheckpointMigrationV1$' ./internal/decision | tee "$RUNNER_TEMP/checkpoint-v1.log"
+          grep -Fq -- '--- PASS: TestMetadataCheckpointMigrationV1 ' "$RUNNER_TEMP/checkpoint-v1.log"
+      - name: Verify Checkpoint install and restricted attestation command
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v ./cmd/metadata-checkpoint | tee "$RUNNER_TEMP/checkpoint-command.log"
+          grep -Fq -- '--- PASS: TestRunRejectsIncompleteOrUnsafeConfiguration ' "$RUNNER_TEMP/checkpoint-command.log"
+          grep -Fq -- '--- PASS: TestCheckpointInstallAndRestrictedAttestationCommand ' "$RUNNER_TEMP/checkpoint-command.log"
+      - name: Verify Metadata Receipt durable trust history candidate
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataTrustHistoryPostgresCandidate$' ./internal/decision | tee "$RUNNER_TEMP/metadata-trust-history.log"
+          grep -Fq -- '--- PASS: TestMetadataTrustHistoryPostgresCandidate ' "$RUNNER_TEMP/metadata-trust-history.log"
+      - name: Verify fresh V6 migration and independent attestor
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          go test -race -count=1 -v -run '^TestMetadataTrustMigrationV6FreshAttestation$' ./internal/decision | tee "$RUNNER_TEMP/metadata-v6.log"
+          grep -Fq -- '--- PASS: TestMetadataTrustMigrationV6FreshAttestation ' "$RUNNER_TEMP/metadata-v6.log"
       # The Outbox catalog-restoration regression was historically intermittent.
       # Repeat this PostgreSQL 16 integration scenario in CI; production code does not retry attestation.
       - name: Repeat PostgreSQL Outbox catalog restoration regression
