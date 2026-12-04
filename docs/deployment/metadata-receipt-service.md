@@ -18,9 +18,16 @@ authorization service and does not issue EngageGuard Permits.
   returned directly with `Cache-Control: no-store`.
 
 Every POST repeats the deployment catalog/role checks and Runtime/ACP live
-resolution. The receipt response is synchronously written while the shared
-Checkpoint lock is held. A receipt is historical commit evidence, not current
-authorization, approval, a Permit, or proof that a protected effect executed.
+resolution. The service holds a shared Decision migration advisory lock
+`(71004,1)` across catalog verification, commit and synchronous delivery.
+Checkpoint transactions hold the shared Checkpoint migration lock `(71003,1)`;
+the V1 installer takes its exclusive counterpart. Decision migrations 0005
+and 0006 also take the exclusive Decision lock.
+
+The receipt response is synchronously written while both the shared Decision
+migration fence and the Checkpoint trust fence are held. A receipt is historical
+commit evidence, not current authorization, approval, a Permit, or proof that a
+protected effect executed.
 
 ## 2. Database topology and credentials
 
@@ -109,7 +116,11 @@ Startup fails closed unless all of the following pass:
 7. Runtime and ACP endpoints have distinct HTTPS origins and SPIFFE identities.
 
 No migration is applied by the receipt service. Schema installation and
-role provisioning remain separate operator tasks.
+role provisioning remain separate operator tasks. Run Decision migrations
+0005/0006 transactionally so their exclusive advisory locks remain held for
+the full DDL transaction. Restrict privileged DDL to the reviewed migration
+runner; arbitrary manual DDL that bypasses the lock contract is outside the
+fence and remains a release blocker.
 
 ## 5. Remaining production work
 
