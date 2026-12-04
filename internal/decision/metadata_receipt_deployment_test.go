@@ -108,5 +108,8 @@ func TestMetadataReceiptDeploymentCatalogAttestorIsReadOnly(t *testing.T) {
 	if _,err:=admin.ExecContext(ctx,"GRANT UPDATE ON "+schema+".schema_migrations TO "+role);err!=nil { t.Fatal(err) }
 	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,attestor,schema);!errors.Is(err,ErrCatalogDrift) { t.Fatal("attestor with migration write accepted") }
 	if _,err:=admin.ExecContext(ctx,"REVOKE UPDATE ON "+schema+".schema_migrations FROM "+role);err!=nil { t.Fatal(err) }
+	if _,err:=admin.ExecContext(ctx,"GRANT UPDATE (checksum) ON "+schema+".schema_migrations TO "+role);err!=nil { t.Fatal(err) }
+	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,attestor,schema);!errors.Is(err,ErrCatalogDrift) { t.Fatal("attestor with column-level migration write accepted") }
+	if _,err:=admin.ExecContext(ctx,"REVOKE UPDATE (checksum) ON "+schema+".schema_migrations FROM "+role);err!=nil { t.Fatal(err) }
 	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,attestor,schema);err!=nil { t.Fatalf("restored attestor rejected: %v",err) }
 }
