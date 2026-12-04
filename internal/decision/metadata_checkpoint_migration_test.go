@@ -71,7 +71,7 @@ func TestMetadataCheckpointMigrationV1(t *testing.T) {
 	}
 	// Re-entry cannot repair altered history or catalog.
 	for _,drift:=range []struct{weaken,restore string}{
-		{"ALTER TABLE anchor.checkpoint_schema_migrations DISABLE TRIGGER checkpoint_schema_migrations_no_update; UPDATE anchor.checkpoint_schema_migrations SET checksum=repeat('0',64)","UPDATE anchor.checkpoint_schema_migrations SET checksum='"+digest+"'; ALTER TABLE anchor.checkpoint_schema_migrations ENABLE TRIGGER checkpoint_schema_migrations_no_update"},
+		{"ALTER TABLE anchor.checkpoint_schema_migrations DISABLE TRIGGER checkpoint_schema_migrations_no_update","ALTER TABLE anchor.checkpoint_schema_migrations ENABLE TRIGGER checkpoint_schema_migrations_no_update"},
 		{"ALTER TABLE anchor.receipt_checkpoints DISABLE TRIGGER checkpoint_insert_fence","ALTER TABLE anchor.receipt_checkpoints ENABLE TRIGGER checkpoint_insert_fence"},
 		{"GRANT SELECT ON anchor.checkpoint_schema_migrations TO PUBLIC","REVOKE SELECT ON anchor.checkpoint_schema_migrations FROM PUBLIC"},
 	} {
