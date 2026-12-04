@@ -81,7 +81,14 @@ func verifyCatalogAttestorTransactionIdentity(ctx context.Context,tx *sql.Tx,sch
 		  AND NOT pg_catalog.has_table_privilege(current_user,oid,'DELETE')
 		  AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRUNCATE')
 		  AND NOT pg_catalog.has_table_privilege(current_user,oid,'REFERENCES')
-		  AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRIGGER') FROM migration)
+		  AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRIGGER')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM pg_catalog.pg_attribute a
+		    WHERE a.attrelid=oid AND a.attnum>0 AND NOT a.attisdropped
+		      AND (pg_catalog.has_column_privilege(current_user,oid,a.attnum,'INSERT')
+		        OR pg_catalog.has_column_privilege(current_user,oid,a.attnum,'UPDATE')
+		        OR pg_catalog.has_column_privilege(current_user,oid,a.attnum,'REFERENCES'))
+		  ) FROM migration)
 		AND NOT EXISTS (
 		  SELECT 1 FROM pg_catalog.pg_class rel
 		  JOIN pg_catalog.pg_namespace ns ON ns.oid=rel.relnamespace
