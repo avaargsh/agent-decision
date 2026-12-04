@@ -225,7 +225,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	exec("INSERT INTO "+schema+".decision_tenant_logins(login_role,tenant_id,login_kind) VALUES ($1,$2,'application')",appRole,"tenant-a")
 	appDB,appPin:=open(appRole)
 	defer appDB.Close()
-	attestorDB,attestorPin:=open(attestorRole)
+	attestorDB,_:=open(attestorRole)
 	defer attestorDB.Close()
 	ledger,err:=newBoundPostgresStore(appDB,schema,"tenant-a",appPin)
 	if err!=nil { t.Fatal(err) }
