@@ -3,6 +3,7 @@ package decision
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"time"
 )
 
@@ -11,6 +12,7 @@ import (
 // observation, the tenant-bound ledger, and the read-only checkpoint gate.
 // It does not authorize a protected effect or create an EngageGuard Permit.
 type metadataReceiptIssuer struct {
+	catalogAttestor *sql.DB
 	store *PostgresStore
 	resolver *metadataCandidateResolver
 	gate *metadataCheckpointReceiptGate
@@ -78,8 +80,10 @@ func (s *metadataReceiptIssuer) Ready(ctx context.Context) error {
 	if s==nil || ctx==nil { return ErrAuthorityRejected }
 	ctx,cancel:=context.WithTimeout(ctx,15*time.Second)
 	defer cancel()
-	if err:=verifyInstalledMetadataCatalogV6(ctx,s.store.db,s.store.bound.schema);err!=nil { return err }
+	if s.catalogAttestor==nil { return ErrCatalogDrift }
+	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,s.catalogAttestor,s.store.bound.schema);err!=nil { return err }
 	if err:=verifyMetadataRuntimeRoleV5(ctx,s.store.db,s.store.bound.schema,RuntimeRoleApplication,s.store.bound.login);err!=nil { return err }
+	if err:=VerifyInstalledMetadataCheckpointV1(ctx,s.gate.checkpoint.db,s.gate.checkpoint.schema,s.gate.checkpoint.binding.Database,s.gate.history.binding.Database);err!=nil { return err }
 	_,err:=s.gate.bindSigner(ctx,s.key)
 	return err
 }
