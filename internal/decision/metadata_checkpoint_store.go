@@ -179,5 +179,47 @@ func (s *metadataCheckpointStore) verifyCheckpointLoginTx(ctx context.Context,tx
 		`,s.schema,rel.name,rel.cols,rel.insert).Scan(&ok)
 		if err!=nil || !ok { return fmt.Errorf("%w: checkpoint relation ACL %s",ErrCatalogDrift,rel.name) }
 	}
+	if err:=verifyCheckpointMigrationLedgerACLTx(ctx,tx,s.schema,!s.publisher);err!=nil { return err }
 	return verifyUnreviewedDatabaseAccessTx(ctx,tx,s.schema,false,false,true)
+}
+
+func verifyCheckpointMigrationLedgerACLTx(ctx context.Context,tx *sql.Tx,schema string,reader bool)error {
+	var ok bool
+	err:=tx.QueryRowContext(ctx,`WITH ledger AS (
+		SELECT pg_catalog.to_regclass(pg_catalog.format('%I.%I',$1::text,'checkpoint_schema_migrations')) AS oid
+	)
+	SELECT (SELECT oid IS NOT NULL FROM ledger)
+	AND (SELECT CASE WHEN $2::boolean THEN
+		pg_catalog.has_table_privilege(current_user,oid,'SELECT')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'INSERT')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'UPDATE')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'DELETE')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRUNCATE')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'REFERENCES')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRIGGER')
+	ELSE
+		NOT pg_catalog.has_table_privilege(current_user,oid,'SELECT')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'INSERT')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'UPDATE')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'DELETE')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRUNCATE')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'REFERENCES')
+		AND NOT pg_catalog.has_table_privilege(current_user,oid,'TRIGGER')
+	END FROM ledger)
+	AND NOT EXISTS (
+		SELECT 1 FROM ledger,pg_catalog.pg_attribute a
+		WHERE a.attrelid=ledger.oid AND a.attnum>0 AND NOT a.attisdropped
+		AND CASE WHEN $2::boolean THEN
+			pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'INSERT')
+			OR pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'UPDATE')
+			OR pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'REFERENCES')
+		ELSE
+			pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'SELECT')
+			OR pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'INSERT')
+			OR pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'UPDATE')
+			OR pg_catalog.has_column_privilege(current_user,ledger.oid,a.attnum,'REFERENCES')
+		END
+	)`,schema,reader).Scan(&ok)
+	if err!=nil || !ok { return fmt.Errorf("%w: checkpoint migration ledger LOGIN ACL",ErrCatalogDrift) }
+	return nil
 }
