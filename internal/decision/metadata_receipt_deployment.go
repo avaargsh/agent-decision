@@ -3,11 +3,8 @@ package decision
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
-	"crypto/x509"
 	"database/sql"
 	"fmt"
-	"strings"
 )
 
 // MetadataReceiptIssuerConfig is deployment-owned. Each role receives its
@@ -195,6 +192,3 @@ func NewMetadataReceiptIssuer(ctx context.Context,cfg MetadataReceiptIssuerConfi
 	return issuer,nil
 }
 
-var _ = strings.TrimSpace
-var _ = tls.VersionTLS13
-var _ = x509.KeyUsageDigitalSignature
