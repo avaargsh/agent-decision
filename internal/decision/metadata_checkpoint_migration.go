@@ -102,11 +102,42 @@ func verifyCheckpointInstallationTx(ctx context.Context,tx *sql.Tx) error {
 		  AND bool_and(attnotnull AND NOT atthasdef AND attgenerated='' AND attidentity='') FROM attrs)
 		AND NOT EXISTS (SELECT 1 FROM rel,LATERAL pg_catalog.aclexplode(COALESCE(rel.relacl,pg_catalog.acldefault('r',rel.relowner))) acl WHERE acl.grantee=0)
 		AND NOT EXISTS (SELECT 1 FROM attrs,LATERAL pg_catalog.aclexplode(attrs.attacl) acl WHERE acl.grantee=0)
-		AND (SELECT count(*)=1 FROM pg_catalog.pg_constraint c,rel WHERE c.conrelid=rel.oid AND c.contype='p' AND c.convalidated AND NOT c.condeferrable AND c.conkey=ARRAY[1]::smallint[])
-		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t,rel WHERE t.tgrelid=rel.oid)
+		AND (SELECT count(*)=1 FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_index i ON i.indrelid=c.conrelid AND i.indexrelid=c.conindid,rel
+		  WHERE c.conrelid=rel.oid AND c.contype='p' AND c.convalidated AND NOT c.condeferrable AND c.conkey=ARRAY[1]::smallint[]
+		    AND i.indisprimary AND i.indisvalid AND i.indisready AND i.indisunique AND i.indnatts=i.indnkeyatts AND i.indpred IS NULL AND i.indexprs IS NULL)
+		AND (SELECT count(*)=4 FROM pg_catalog.pg_constraint c,rel WHERE c.conrelid=rel.oid)
+		AND (SELECT count(*)=3 FROM pg_catalog.pg_constraint c,rel WHERE c.conrelid=rel.oid AND c.contype='c' AND c.convalidated AND NOT c.connoinherit)
 		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy p,rel WHERE p.polrelid=rel.oid)
+		AND (SELECT count(*)=3 AND count(*) FILTER (WHERE
+		  ((t.tgname='checkpoint_schema_migrations_no_update' AND t.tgtype=19)
+		    OR (t.tgname='checkpoint_schema_migrations_no_delete' AND t.tgtype=11)
+		    OR (t.tgname='checkpoint_schema_migrations_no_truncate' AND t.tgtype=34))
+		  AND t.tgfoid=pg_catalog.to_regprocedure('reject_checkpoint_mutation()')
+		  AND t.tgenabled='O' AND t.tgqual IS NULL AND t.tgattr::text=''
+		  AND t.tgnargs=0 AND t.tgconstraint=0 AND NOT t.tgdeferrable AND NOT t.tginitdeferred)=3
+		  FROM pg_catalog.pg_trigger t,rel WHERE t.tgrelid=rel.oid)
+		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n,LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl,pg_catalog.acldefault('n',n.nspowner))) acl
+		  WHERE n.nspname=pg_catalog.current_schema() AND acl.privilege_type='CREATE' AND acl.grantee<>n.nspowner)
+		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+		  WHERE n.nspname=pg_catalog.current_schema() AND c.relkind IN ('r','p','v','m','f','S')
+		    AND c.relname NOT IN ('checkpoint_schema_migrations','receipt_checkpoints','receipt_checkpoint_logins'))
+		AND (SELECT count(*)=2 AND count(DISTINCT p.proname)=2 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+		  WHERE n.nspname=pg_catalog.current_schema() AND p.proname IN ('reject_checkpoint_mutation','lock_checkpoint_scope'))
+		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+		  WHERE n.nspname=pg_catalog.current_schema() AND p.proname NOT IN ('reject_checkpoint_mutation','lock_checkpoint_scope'))
 	`).Scan(&ok)
 	if err!=nil || !ok { return fmt.Errorf("%w: checkpoint migration history catalog: %v",ErrCatalogDrift,err) }
+	for _, check := range []struct{name,expression string}{
+		{"checkpoint_schema_migrations_version_check","(version > 0)"},
+		{"checkpoint_schema_migrations_name_check","(name <> ''::text)"},
+		{"checkpoint_schema_migrations_checksum_check","(checksum ~ '^[a-f0-9]{64}$'::text)"},
+	} {
+		var expression string
+		err:=tx.QueryRowContext(ctx,`SELECT pg_catalog.pg_get_expr(conbin,conrelid) FROM pg_catalog.pg_constraint
+			WHERE conrelid=pg_catalog.to_regclass('checkpoint_schema_migrations') AND conname=$1
+			  AND contype='c' AND convalidated AND NOT connoinherit`,check.name).Scan(&expression)
+		if err!=nil || expression!=check.expression { return fmt.Errorf("%w: checkpoint migration constraint %s: %q: %v",ErrCatalogDrift,check.name,expression,err) }
+	}
 	var count int
 	var matches bool
 	err=tx.QueryRowContext(ctx,"SELECT count(*),COALESCE(bool_and(version=1 AND name=$1 AND checksum=$2),false) FROM checkpoint_schema_migrations",checkpointMigrationName,acpHash(checkpointMigrationV1)).Scan(&count,&matches)

@@ -1,8 +1,8 @@
 -- Checkpoint V1: independent database, explicit fresh installation only.
 CREATE TABLE checkpoint_schema_migrations (
-    version INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    checksum TEXT NOT NULL
+    version INTEGER PRIMARY KEY CHECK (version > 0),
+    name TEXT NOT NULL CHECK (name <> ''),
+    checksum TEXT NOT NULL CHECK (checksum ~ '^[a-f0-9]{64}$')
 );
 REVOKE ALL ON TABLE checkpoint_schema_migrations FROM PUBLIC;
 
@@ -12,6 +12,13 @@ BEGIN
 END;
 $checkpoint_guard$;
 REVOKE ALL ON FUNCTION reject_checkpoint_mutation() FROM PUBLIC;
+CREATE TRIGGER checkpoint_schema_migrations_no_update BEFORE UPDATE ON checkpoint_schema_migrations
+FOR EACH ROW EXECUTE FUNCTION reject_checkpoint_mutation();
+CREATE TRIGGER checkpoint_schema_migrations_no_delete BEFORE DELETE ON checkpoint_schema_migrations
+FOR EACH ROW EXECUTE FUNCTION reject_checkpoint_mutation();
+CREATE TRIGGER checkpoint_schema_migrations_no_truncate BEFORE TRUNCATE ON checkpoint_schema_migrations
+FOR EACH STATEMENT EXECUTE FUNCTION reject_checkpoint_mutation();
+
 CREATE FUNCTION lock_checkpoint_scope() RETURNS trigger LANGUAGE plpgsql AS $checkpoint_lock$
 BEGIN
     PERFORM pg_catalog.pg_advisory_xact_lock(
