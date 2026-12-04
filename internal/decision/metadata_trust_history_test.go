@@ -167,6 +167,7 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 		checkExec("CREATE ROLE "+role+" LOGIN PASSWORD 'ephemeral_"+role+"'")
 		checkExec("GRANT USAGE ON SCHEMA anchor TO "+role)
 		checkExec("GRANT SELECT ON anchor.receipt_checkpoints,anchor.receipt_checkpoint_logins TO "+role)
+		if role==checkRead { checkExec("GRANT SELECT ON anchor.checkpoint_schema_migrations TO "+role) }
 		kind:="reader"
 		if role==checkPub { kind="publisher" }
 		if _,err:=checkAdmin.ExecContext(ctx,"INSERT INTO anchor.receipt_checkpoint_logins VALUES ($1,$2,$3,$4)",role,"tenant-a","decision",kind);err!=nil { t.Fatal(err) }
