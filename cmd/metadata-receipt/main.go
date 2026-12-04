@@ -55,7 +55,7 @@ func verifyInboundClient(state tls.ConnectionState,expected string)error {
 	if !validSPIFFE(expected) || state.Version!=tls.VersionTLS13 ||
 		len(state.PeerCertificates)==0 || len(state.VerifiedChains)==0 || len(state.VerifiedChains[0])==0 { return errors.New("unverified client identity") }
 	leaf:=state.PeerCertificates[0]
-	if leaf==nil || !bytes.Equal(leaf.Raw,state.VerifiedChains[0][0].Raw) { return errors.New("verified client chain does not match peer") }
+	if leaf==nil || state.VerifiedChains[0][0]==nil || !bytes.Equal(leaf.Raw,state.VerifiedChains[0][0].Raw) { return errors.New("verified client chain does not match peer") }
 	now:=time.Now()
 	if leaf==nil || leaf.IsCA || len(leaf.URIs)!=1 || leaf.URIs[0]==nil ||
 		leaf.URIs[0].String()!=expected || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) ||

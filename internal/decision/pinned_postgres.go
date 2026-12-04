@@ -40,7 +40,7 @@ func (p *PinnedPostgres) Close() error {
 
 func verifyPinnedPostgresPeer(state tls.ConnectionState,expected string) error {
 	if !digestRe.MatchString(expected) || state.Version!=tls.VersionTLS13 ||
-		len(state.PeerCertificates)==0 || len(state.VerifiedChains)==0 || len(state.VerifiedChains[0])==0 ||
+		len(state.PeerCertificates)==0 || len(state.VerifiedChains)==0 || len(state.VerifiedChains[0])==0 || state.VerifiedChains[0][0]==nil ||
 		state.PeerCertificates[0]==nil || len(state.PeerCertificates[0].Raw)==0 ||
 		!bytes.Equal(state.PeerCertificates[0].Raw,state.VerifiedChains[0][0].Raw) {
 		return ErrCatalogDrift

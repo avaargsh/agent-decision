@@ -97,7 +97,7 @@ func validMetadataReceiptClient(r *http.Request,expectedSPIFFE string)bool {
 	if r==nil || r.TLS==nil || !validMetadataReceiptSPIFFE(expectedSPIFFE) ||
 		len(r.TLS.PeerCertificates)==0 || len(r.TLS.VerifiedChains)==0 || len(r.TLS.VerifiedChains[0])==0 { return false }
 	leaf:=r.TLS.PeerCertificates[0]
-	if leaf==nil || !bytes.Equal(leaf.Raw,r.TLS.VerifiedChains[0][0].Raw) { return false }
+	if leaf==nil || r.TLS.VerifiedChains[0][0]==nil || !bytes.Equal(leaf.Raw,r.TLS.VerifiedChains[0][0].Raw) { return false }
 	now:=time.Now()
 	if leaf==nil || leaf.IsCA || len(leaf.URIs)!=1 || leaf.URIs[0]==nil ||
 		leaf.URIs[0].String()!=expectedSPIFFE || now.Before(leaf.NotBefore) ||
