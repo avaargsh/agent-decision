@@ -66,14 +66,28 @@ func (s *metadataReceiptIssuer) issueResolved(ctx context.Context,expected metad
 	return signer.commitAndDeliver(ctx,s.store,s.resolver,expected,now.UTC().Truncate(time.Microsecond),deliver)
 }
 
-func (s *metadataReceiptIssuer) verifyDeploymentCatalog(ctx context.Context) error {
+func (s *metadataReceiptIssuer) acquireDecisionCatalogFence(ctx context.Context)(*sql.Tx,error) {
 	if s==nil || ctx==nil || s.catalogAttestor==nil || s.store==nil || s.store.bound==nil ||
 		s.catalogAttestorBinding.Database=="" || s.catalogAttestorBinding.RoleName=="" || s.catalogAttestorBinding.RoleOID==0 {
-		return ErrCatalogDrift
+		return nil,ErrCatalogDrift
 	}
-	binding,err:=inspectCatalogAttestorBinding(ctx,s.catalogAttestor,s.store.bound.schema)
-	if err!=nil || binding!=s.catalogAttestorBinding { return ErrCatalogDrift }
-	if err:=VerifyMetadataReceiptDeploymentCatalog(ctx,s.catalogAttestor,s.store.bound.schema);err!=nil { return err }
+	tx,err:=s.catalogAttestor.BeginTx(ctx,&sql.TxOptions{ReadOnly:true})
+	if err!=nil { return nil,storeUnavailable("begin Decision catalog fence",err) }
+	fail:=func(err error)(*sql.Tx,error){ _=tx.Rollback();return nil,err }
+	if err:=verifyCatalogAttestorTransactionIdentity(ctx,tx,s.store.bound.schema);err!=nil { return fail(err) }
+	binding,err:=catalogAttestorBindingTx(ctx,tx)
+	if err!=nil || binding!=s.catalogAttestorBinding { return fail(ErrCatalogDrift) }
+	if _,err:=tx.ExecContext(ctx,"SELECT pg_catalog.pg_advisory_xact_lock_shared(71004,1)");err!=nil {
+		return fail(storeUnavailable("lock Decision migration fence",err))
+	}
+	return tx,nil
+}
+
+func (s *metadataReceiptIssuer) verifyDeploymentCatalog(ctx context.Context,fence *sql.Tx) error {
+	if s==nil || ctx==nil || fence==nil { return ErrCatalogDrift }
+	// The shared advisory fence remains held by the caller through commit and
+	// synchronous delivery. V5/V6 migration transactions take its exclusive mate.
+	if err:=verifyInstalledDecisionCatalog(ctx,s.catalogAttestor,s.store.bound.schema,6);err!=nil { return err }
 	if err:=verifyMetadataRuntimeRoleV5(ctx,s.store.db,s.store.bound.schema,RuntimeRoleApplication,s.store.bound.login);err!=nil { return err }
 	if err:=VerifyInstalledMetadataCheckpointV1(ctx,s.gate.checkpoint.db,s.gate.checkpoint.schema,s.gate.checkpoint.binding.Database,s.gate.history.binding.Database);err!=nil { return err }
 	return nil
@@ -86,7 +100,10 @@ func (s *metadataReceiptIssuer) IssueAndDeliver(ctx context.Context,runID,invoca
 	if s==nil || ctx==nil || deliver==nil { return false,ErrAuthorityRejected }
 	ctx,cancel:=context.WithTimeout(ctx,30*time.Second)
 	defer cancel()
-	if err:=s.verifyDeploymentCatalog(ctx);err!=nil { return false,err }
+	fence,err:=s.acquireDecisionCatalogFence(ctx)
+	if err!=nil { return false,err }
+	defer fence.Rollback()
+	if err:=s.verifyDeploymentCatalog(ctx,fence);err!=nil { return false,err }
 	expected,err:=s.resolver.resolve(ctx,runID,invocationID)
 	if err!=nil { return false,err }
 	return s.issueResolved(ctx,expected,time.Now().UTC(),deliver)
@@ -98,8 +115,11 @@ func (s *metadataReceiptIssuer) Ready(ctx context.Context) error {
 	if s==nil || ctx==nil { return ErrAuthorityRejected }
 	ctx,cancel:=context.WithTimeout(ctx,30*time.Second)
 	defer cancel()
-	if err:=s.verifyDeploymentCatalog(ctx);err!=nil { return err }
-	_,err:=s.gate.bindSigner(ctx,s.key)
+	fence,err:=s.acquireDecisionCatalogFence(ctx)
+	if err!=nil { return err }
+	defer fence.Rollback()
+	if err:=s.verifyDeploymentCatalog(ctx,fence);err!=nil { return err }
+	_,err=s.gate.bindSigner(ctx,s.key)
 	return err
 }
 

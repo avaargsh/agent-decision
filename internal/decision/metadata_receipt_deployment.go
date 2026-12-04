@@ -121,6 +121,17 @@ func verifyCatalogAttestorTransactionIdentity(ctx context.Context,tx *sql.Tx,sch
 	return nil
 }
 
+func catalogAttestorBindingTx(ctx context.Context,tx *sql.Tx)(runtimeLoginBinding,error) {
+	var binding runtimeLoginBinding
+	if ctx==nil || tx==nil { return binding,ErrCatalogDrift }
+	var oid int64
+	err:=tx.QueryRowContext(ctx,`SELECT pg_catalog.current_database(),session_user::text,r.oid::bigint
+		FROM pg_catalog.pg_roles r WHERE r.rolname=session_user AND r.rolcanlogin`).Scan(&binding.Database,&binding.RoleName,&oid)
+	if err!=nil || oid<1 || oid>int64(^uint32(0)) { return runtimeLoginBinding{},ErrCatalogDrift }
+	binding.RoleOID=uint32(oid)
+	return binding,nil
+}
+
 func inspectCatalogAttestorBinding(ctx context.Context,db *sql.DB,schema string)(runtimeLoginBinding,error) {
 	var binding runtimeLoginBinding
 	if ctx==nil || db==nil || !validDecisionSchema(schema) { return binding,ErrCatalogDrift }
@@ -128,11 +139,8 @@ func inspectCatalogAttestorBinding(ctx context.Context,db *sql.DB,schema string)
 	if err!=nil { return binding,storeUnavailable("begin catalog attestor inspection",err) }
 	defer tx.Rollback()
 	if err:=verifyCatalogAttestorTransactionIdentity(ctx,tx,schema);err!=nil { return binding,err }
-	var oid int64
-	err=tx.QueryRowContext(ctx,`SELECT pg_catalog.current_database(),session_user::text,r.oid::bigint
-		FROM pg_catalog.pg_roles r WHERE r.rolname=session_user AND r.rolcanlogin`).Scan(&binding.Database,&binding.RoleName,&oid)
-	if err!=nil || oid<1 || oid>int64(^uint32(0)) { return runtimeLoginBinding{},ErrCatalogDrift }
-	binding.RoleOID=uint32(oid)
+	binding,err=catalogAttestorBindingTx(ctx,tx)
+	if err!=nil { return runtimeLoginBinding{},err }
 	if err:=tx.Commit();err!=nil { return runtimeLoginBinding{},storeUnavailable("commit catalog attestor inspection",err) }
 	return binding,nil
 }

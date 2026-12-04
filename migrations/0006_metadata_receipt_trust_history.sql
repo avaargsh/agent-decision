@@ -1,3 +1,6 @@
+-- Serialize trust-history catalog migration against active Receipt issuance.
+SELECT pg_catalog.pg_advisory_xact_lock(71004,1);
+
 -- Version 6: explicit opt-in receipt trust history and restricted LOGIN mapping.
 CREATE TABLE metadata_receipt_trust_history (
     tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),

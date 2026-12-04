@@ -29,6 +29,11 @@ func (s *metadataCheckpointStore) begin(ctx context.Context,write bool)(*sql.Tx,
 	if s==nil || ctx==nil || (write && !s.publisher) { return nil,ErrAuthorityRejected }
 	tx,err:=s.db.BeginTx(ctx,&sql.TxOptions{ReadOnly:!write})
 	if err!=nil { return nil,storeUnavailable("begin checkpoint transaction",err) }
+	// Serialize all Checkpoint catalog reads/writes against the V1 installer.
+	if _,err:=tx.ExecContext(ctx,"SELECT pg_catalog.pg_advisory_xact_lock_shared(71003,1)");err!=nil {
+		_ = tx.Rollback()
+		return nil,storeUnavailable("lock checkpoint migration fence",err)
+	}
 	if err:=verifyRuntimeTransactionIdentity(ctx,tx,s.schema,&s.binding);err!=nil { tx.Rollback();return nil,err }
 	if err:=verifyMetadataCheckpointCatalog(ctx,tx);err!=nil { tx.Rollback();return nil,err }
 	if err:=s.verifyCheckpointLoginTx(ctx,tx);err!=nil { tx.Rollback();return nil,err }
