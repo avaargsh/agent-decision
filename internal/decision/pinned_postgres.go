@@ -89,7 +89,9 @@ func OpenPinnedPostgres(ctx context.Context,dsn,expectedServerCertSHA256,schema 
 	}
 	var ssl bool
 	var version string
-	if err:=db.QueryRowContext(ctx,"SELECT ssl,version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()").Scan(&ssl,&version);err!=nil || !ssl || version!="TLSv1.3" {
+	var clientDN sql.NullString
+	if err:=db.QueryRowContext(ctx,"SELECT ssl,version,client_dn FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()").Scan(&ssl,&version,&clientDN);err!=nil ||
+		!ssl || version!="TLSv1.3" || !clientDN.Valid || strings.TrimSpace(clientDN.String)=="" {
 		_ = db.Close()
 		return nil,ErrCatalogDrift
 	}
