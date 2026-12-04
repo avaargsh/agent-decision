@@ -58,7 +58,8 @@ func TestCheckpointInstallAndRestrictedAttestationCommand(t *testing.T) {
 	if _,err:=owner.ExecContext(ctx,"CREATE SCHEMA anchor");err!=nil { t.Fatal(err) }
 	if err:=run(ctx,"install",owner,"anchor",checkpointDB,decisionDB);err!=nil { t.Fatalf("install command: %v",err) }
 	if err:=run(ctx,"install",owner,"anchor",checkpointDB,decisionDB);err!=nil { t.Fatalf("idempotent install command: %v",err) }
-	if err:=run(ctx,"install",owner,"anchor",decisionDB,decisionDB);err==nil { t.Fatal("wrong database pin accepted") }
+	if err:=run(ctx,"install",owner,"anchor","not_the_connected_checkpoint_db",decisionDB);err==nil { t.Fatal("wrong connected database pin accepted") }
+	if err:=run(ctx,"install",owner,"anchor",decisionDB,decisionDB);err==nil { t.Fatal("equal checkpoint and decision database names accepted") }
 
 	if _,err:=owner.ExecContext(ctx,"CREATE ROLE "+role+" LOGIN PASSWORD 'ephemeral_"+role+"'");err!=nil { t.Fatal(err) }
 	if _,err:=owner.ExecContext(ctx,"GRANT USAGE ON SCHEMA anchor TO "+role);err!=nil { t.Fatal(err) }

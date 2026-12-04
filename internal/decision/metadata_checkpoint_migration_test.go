@@ -59,13 +59,19 @@ func TestMetadataCheckpointMigrationV1(t *testing.T) {
 	reader:=stdlib.OpenDB(readerCfg)
 	defer reader.Close()
 	if err:=verifyInstalledMetadataCheckpointV1(ctx,reader,"anchor",name,decisionDB);err!=nil { t.Fatalf("restricted attestation: %v",err) }
+	for _,q:=range []string{
+		"UPDATE anchor.checkpoint_schema_migrations SET checksum=repeat('0',64)",
+		"DELETE FROM anchor.checkpoint_schema_migrations",
+		"TRUNCATE anchor.checkpoint_schema_migrations",
+	} {
+		if _,err:=db.ExecContext(ctx,q);err==nil { t.Fatalf("migration history mutation accepted: %s",q) }
+	}
 	for _,q:=range []string{"SELECT * FROM anchor.receipt_checkpoints","SELECT * FROM anchor.receipt_checkpoint_logins","UPDATE anchor.checkpoint_schema_migrations SET checksum=repeat('0',64)","CREATE TABLE anchor.forbidden(id integer)"} {
 		if _,err:=reader.ExecContext(ctx,q);err==nil { t.Fatalf("restricted attestor access accepted: %s",q) }
 	}
 	// Re-entry cannot repair altered history or catalog.
 	for _,drift:=range []struct{weaken,restore string}{
-		{"UPDATE anchor.checkpoint_schema_migrations SET checksum=repeat('0',64)","UPDATE anchor.checkpoint_schema_migrations SET checksum='"+digest+"'"},
-		{"INSERT INTO anchor.checkpoint_schema_migrations VALUES (2,'future.sql',repeat('a',64))","DELETE FROM anchor.checkpoint_schema_migrations WHERE version=2"},
+		{"ALTER TABLE anchor.checkpoint_schema_migrations DISABLE TRIGGER checkpoint_schema_migrations_no_update; UPDATE anchor.checkpoint_schema_migrations SET checksum=repeat('0',64)","UPDATE anchor.checkpoint_schema_migrations SET checksum='"+digest+"'; ALTER TABLE anchor.checkpoint_schema_migrations ENABLE TRIGGER checkpoint_schema_migrations_no_update"},
 		{"ALTER TABLE anchor.receipt_checkpoints DISABLE TRIGGER checkpoint_insert_fence","ALTER TABLE anchor.receipt_checkpoints ENABLE TRIGGER checkpoint_insert_fence"},
 		{"GRANT SELECT ON anchor.checkpoint_schema_migrations TO PUBLIC","REVOKE SELECT ON anchor.checkpoint_schema_migrations FROM PUBLIC"},
 	} {
@@ -75,6 +81,18 @@ func TestMetadataCheckpointMigrationV1(t *testing.T) {
 		exec(drift.restore)
 		if err:=verifyInstalledMetadataCheckpointV1(ctx,reader,"anchor",name,decisionDB);err!=nil { t.Fatalf("restored attestation: %v",err) }
 	}
+	exec("CREATE TABLE anchor.unreviewed_extra (payload text)")
+	if err:=verifyInstalledMetadataCheckpointV1(ctx,reader,"anchor",name,decisionDB);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("unreviewed relation accepted: %v",err) }
+	exec("DROP TABLE anchor.unreviewed_extra")
+	exec("GRANT CREATE ON SCHEMA anchor TO PUBLIC")
+	if err:=verifyInstalledMetadataCheckpointV1(ctx,reader,"anchor",name,decisionDB);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("PUBLIC schema CREATE accepted: %v",err) }
+	exec("REVOKE CREATE ON SCHEMA anchor FROM PUBLIC")
+	if err:=verifyInstalledMetadataCheckpointV1(ctx,reader,"anchor",name,decisionDB);err!=nil { t.Fatalf("restored schema ACL rejected: %v",err) }
+	// A future version is never silently adopted. Insert it only after all
+	// restoration checks because the history ledger is append-only.
+	exec("INSERT INTO anchor.checkpoint_schema_migrations VALUES (2,'future.sql',repeat('a',64))")
+	if err:=verifyInstalledMetadataCheckpointV1(ctx,reader,"anchor",name,decisionDB);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("future migration accepted: %v",err) }
+	if err:=migrateMetadataCheckpointV1(ctx,db,"anchor",name,decisionDB);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("migrator accepted future migration: %v",err) }
 	exec("CREATE SCHEMA legacy")
 	exec("CREATE TABLE legacy.receipt_checkpoints (revision bigint)")
 	if err:=migrateMetadataCheckpointV1(ctx,db,"legacy",name,decisionDB);!errors.Is(err,ErrCatalogDrift) { t.Fatalf("unversioned schema silently adopted: %v",err) }
