@@ -189,6 +189,7 @@ func NewMetadataReceiptIssuer(ctx context.Context,cfg MetadataReceiptIssuerConfi
 	issuer,err:=newMetadataReceiptIssuer(store,resolver,gate,cfg.SigningKey)
 	if err!=nil { return nil,err }
 	issuer.catalogAttestor=cfg.CatalogAttestorDB.db
+	issuer.catalogAttestorBinding=attestorBinding
 	if err:=issuer.Ready(ctx);err!=nil { return nil,err }
 	return issuer,nil
 }
