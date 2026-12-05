@@ -96,3 +96,70 @@ A future remediation proposal must remain a separate typed object. Runtime/Contr
 - Align the versioned Evidence Envelope v1 with producers and Control Plane before implementing freshness scoring, coverage or hypotheses.
 - [x] Repository: apply and catalog-attest PostgreSQL v0004 tenant RLS, including distinct LOGIN mapping, dual-tenant negative tests, GUC-spoof denial and dispatcher-only Outbox access. [ ] Production: provision distinct tenant LOGINs and dispatcher mapping, wire trusted pools/attestor, and record role/TLS/restore receipts.
 - Freeze a generated/client-consumable contract only after these upstream owners agree on the identity and reference semantics.
+
+
+## 8. Private finance target review candidate (offline only)
+
+This candidate is intentionally outside `decision.v1`, `POST /v1/decisions`, the registered SRE strategy and the DecisionRecord ledger. It evaluates a personal, reviewed USD `net_revenue` target batch at `month_region` grain without creating a plan, action, evidence envelope, permit, publication or release.
+
+Producer pin: `avaargsh/data-agent@bc238b5e58543470ae28b469425084b913c41dbb` (draft PR #174). Its `metadata/local_targets.py` emits exact private `local.revenue-target-comparison.v1` bytes. A trusted host must independently replay the input file, reviewed mapping, certified semantic projection and authenticated actual receipts, resolve the expected content and scope pins, and enforce current IAM, freshness, revocation and egress. None of those authorities is supplied by the JSON object or by the offline evaluator. A content hash is not a signature.
+
+The Decision-side private evaluator (`internal/decision/finance_target_offline.go`) checks the byte hash and all scope pins, bounded canonical JSON, explicit non-execution/non-release flags, row/receipt uniqueness, exact integer-cent arithmetic, coverage, deterministic ranking and the producer's domain-separated comparison digest. Only a separately reviewed explicit rule `finance-target-shortfall-v1` with a positive USD-cent threshold and a maximum of 1–3 human review candidates is accepted. Partial actuals (including quality-blocked or absent groups) always abstain; an observed zero is not missing. The result is a private advisory evaluation, never an authoritative DecisionRecord. The rule threshold used in tests is illustrative, not organization policy.
+
+### Versioned personal review rule
+
+The private Decision-owned `local.finance-review-rule.v1` object replaces a raw threshold parameter; the only offline evaluator entry point accepts exact evidence bytes, separately resolved evidence scope pins, exact rule bytes and independently resolved rule pins. It does not accept free-form instructions or an LLM-supplied expression. Rules bind to one personal subject and exact semantic release, definition hash, metric (`net_revenue`), grain (`month_region`) and unit (`USD`). A rule can be reused for different personal datasets or query batches within that same semantic subject scope; it cannot override the certified metric or silently become an organization-wide rule.
+
+The canonical compact JSON rule includes `rule_id`, positive integer `revision` (at most 2^31−1), `strategy_version` (`finance-target-shortfall-v1`), `minimum_shortfall_cents` (1–99,999,999,999,999, the largest supported target in exact cents) and `max_reviews` (1–3). Effect is `HUMAN_REVIEW_ONLY`; status is `UNSIGNED_CANDIDATE`; all five action/execute/publish/answer/dispatch flags are explicitly false. The independent pin contains the expected rule byte SHA-256, ID, active revision and review reference digest. The caller must resolve that entire binding from the authentic, current owner-approved review, not construct it from the untrusted document. Subject identity including tenant partitioning, current revision selection, review provenance, revocation, freshness and egress are still trusted host responsibilities. Neither hash nor review reference alone proves approval. No registry, default rule or latest-version fallback is added. The private result retains the exact rule pin alongside evidence and comparison digests, even on abstention, to make replay attributable to the independently selected revision.
+
+Synthetic Decision-owned artifacts in `internal/decision/testdata/` model a rule edit:
+
+| Rule | Exact SHA-256 | Threshold | Complete evidence result |
+| --- | --- | ---: | --- |
+| `finance_review_rule_v1.json` | `1612e15471c451c859591233685073bfd03e5a072b152a3eb8aaffaa158fca3b` | $30.00 | Two reviews ($100, $30) |
+| `finance_review_rule_v2.json` | `8876df353bb68925c25d61909809da5e9aabc9a98abcba87f5e818b11d0b7dfe` | $100.01 | No review |
+
+Both use the same rule ID and the same synthetic semantic subject as the producer fixtures. Both abstain on partial evidence; changing the threshold never repairs missing actuals. Their separate synthetic review reference digests are fixed in tests, not live review receipts. An old rule cannot be substituted under the new revision pin even if its byte hash is supplied. A coherent threshold edit with the old independent hash also fails. These examples are not customer or enterprise policy, and there is no UI, authorized policy publication, or dispatch integration yet.
+
+### Reproduce the synthetic cross-repository fixtures
+
+From a checkout at the exact Data Agent producer pin above, with its checked-in finance Gold fixture and test dependencies available, run the following Python snippet from its root. The producer test harness independently checks each expected query scope, executes the existing finance query, verifies its SQLite Gold result, binds its receipt, generates the actual producer bytes and independently replays them. The subject, review and semantic projection pins are **synthetic test data**, not live credentials or signed attestations. The output files are intentionally exact compact bytes without a final newline; copy them into this repository's `internal/decision/testdata/`.
+
+```python
+import sys
+from pathlib import Path
+sys.path.insert(0, "tests")
+from test_ontology_local_targets import LocalTargetTests, targets
+
+t = LocalTargetTests()
+t.setUp()
+try:
+    for name, rows, cases in (
+        ("complete", "华南,10月,70,a\n华东,9月,150,b\n华东,10月,250,c\n华北,10月,100,d\n",
+         (("east", "2026-09", "2026-10", "REFERENCE_MATCH", "120.00"),
+          ("east", "2026-10", "2026-11", "REFERENCE_MATCH", "300.00"),
+          ("north", "2026-10", "2026-11", "REFERENCE_MATCH", "0.00"),
+          ("south", "2026-10", "2026-11", "REFERENCE_MATCH", "50.00"))),
+        ("partial", "华北,10月,100,a\n华南,9月,70,b\n",
+         (("south", "2026-09", "2026-10", "NO_GROUP", None),
+          ("north", "2026-10", "2026-11", "REFERENCE_MATCH", "0.00"))),
+    ):
+        table = t.csv(rows)
+        batch = t.batch(table)
+        actuals = t.gold_observations(batch, cases)
+        draft = targets.prepare_target_evidence(batch, actuals)
+        assert t.replay(draft.private_bytes(), draft.content_sha256,
+                        table=table, observations=actuals)["replay_status"] == "REPLAY_MATCH"
+        Path(f"finance_target_{name}.json").write_bytes(draft.private_bytes())
+        print(name, draft.content_sha256)
+finally:
+    t.doCleanups()
+```
+
+Expected SHA-256:
+- complete: `61f671cf425bf8461bc94ec6d6be3402eca29e0f1e23e9f731e42fc644ce1398`
+- partial: `accd6669e234b4cc5f4ee55bece1547ba78d8a0dc68cbdb287efda9da762077c`
+
+Consumer check: `go test ./internal/decision -run '^TestOfflineFinanceTarget' -count=1`.
+
+Production remains gated on the upstream producer review, authenticated ACP/Runtime evidence and policy bindings, a versioned owner-approved finance evidence/strategy contract, current egress/permissions verification and full integration CI. Do not register the candidate as a capability or dispatch its result to EngageGuard. ACP remains the control plane, Runtime owns orchestration, EngageGuard owns action authorization, and Decision owns the future strategy contract.
