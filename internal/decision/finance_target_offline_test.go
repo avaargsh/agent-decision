@@ -62,9 +62,10 @@ func TestOfflineFinanceTargetProducerFixtures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := financeTargetRule{financeTargetRuleVersion, tc.threshold, tc.limit}
-			got, err := evaluateOfflineFinanceTarget(raw, scope, rule)
+			ruleRaw, pin := financeRuleParameters(t, rule)
+			got, err := evaluateOfflineFinanceTarget(raw, scope, ruleRaw, pin)
 			if err != nil || got.Status != tc.wantStatus || got.ContentSHA256 != scope.ContentSHA256 ||
-				got.ComparisonDigest != scope.ComparisonDigest || got.Rule != rule {
+				got.ComparisonDigest != scope.ComparisonDigest || got.Rule != rule || got.RulePin != pin {
 				t.Fatalf("unexpected result: %+v, %v", got, err)
 			}
 			gaps := make([]int64, 0, len(got.Reviews))
@@ -78,14 +79,15 @@ func TestOfflineFinanceTargetProducerFixtures(t *testing.T) {
 			if !reflect.DeepEqual(gaps, tc.wantGaps) {
 				t.Fatalf("gaps %v, want %v", gaps, tc.wantGaps)
 			}
-			again, err := evaluateOfflineFinanceTarget(raw, scope, rule)
+			again, err := evaluateOfflineFinanceTarget(raw, scope, ruleRaw, pin)
 			if err != nil || !reflect.DeepEqual(got, again) {
 				t.Fatal("replay not deterministic")
 			}
 		})
 	}
 	raw, scope = financeFixture(t, "partial")
-	got, err := evaluateOfflineFinanceTarget(raw, scope, financeTargetRule{financeTargetRuleVersion, 1, 3})
+	ruleRaw, pin := financeRuleParameters(t, financeTargetRule{financeTargetRuleVersion, 1, 3})
+	got, err := evaluateOfflineFinanceTarget(raw, scope, ruleRaw, pin)
 	if err != nil || got.Status != "ABSTAINED" || got.Reason != "INCOMPLETE_ACTUALS" || len(got.Reviews) != 0 {
 		t.Fatalf("partial data must not yield a review: %+v, %v", got, err)
 	}
@@ -93,13 +95,14 @@ func TestOfflineFinanceTargetProducerFixtures(t *testing.T) {
 
 func TestOfflineFinanceTargetRejectsBadRuleAndScope(t *testing.T) {
 	raw, scope := financeFixture(t, "complete")
-	rule := financeTargetRule{financeTargetRuleVersion, 1, 3}
+	ruleRaw, pin := financeRuleParameters(t, financeTargetRule{financeTargetRuleVersion, 1, 3})
 	for _, bad := range []financeTargetRule{
 		{}, {"SRE", 1, 1}, {financeTargetRuleVersion, 0, 1},
 		{financeTargetRuleVersion, -1, 1}, {financeTargetRuleVersion, 1, 0},
 		{financeTargetRuleVersion, 1, 4},
 	} {
-		if got, err := evaluateOfflineFinanceTarget(raw, scope, bad); !errors.Is(err, ErrInvalidRequest) || !reflect.DeepEqual(got, financeTargetResult{}) {
+		badRaw, badPin := financeRuleParameters(t, bad)
+		if got, err := evaluateOfflineFinanceTarget(raw, scope, badRaw, badPin); !errors.Is(err, ErrAuthorityRejected) || !reflect.DeepEqual(got, financeTargetResult{}) {
 			t.Fatalf("bad rule accepted: %+v, %v", got, err)
 		}
 	}
@@ -109,7 +112,7 @@ func TestOfflineFinanceTargetRejectsBadRuleAndScope(t *testing.T) {
 		v := reflect.ValueOf(&bad).Elem()
 		v.Field(i).SetString("")
 		t.Run(v.Type().Field(i).Name, func(t *testing.T) {
-			if _, err := evaluateOfflineFinanceTarget(raw, bad, rule); !errors.Is(err, ErrAuthorityRejected) {
+			if _, err := evaluateOfflineFinanceTarget(raw, bad, ruleRaw, pin); !errors.Is(err, ErrAuthorityRejected) {
 				t.Fatalf("bad independent scope accepted: %v", err)
 			}
 		})
@@ -118,7 +121,7 @@ func TestOfflineFinanceTargetRejectsBadRuleAndScope(t *testing.T) {
 
 func TestOfflineFinanceTargetRejectsTamperingEvenWithNewByteHash(t *testing.T) {
 	raw, scope := financeFixture(t, "complete")
-	rule := financeTargetRule{financeTargetRuleVersion, 1, 3}
+	ruleRaw, pin := financeRuleParameters(t, financeTargetRule{financeTargetRuleVersion, 1, 3})
 	str := func(v string) *string { return &v }
 	for _, tc := range []struct {
 		name   string
@@ -180,7 +183,7 @@ func TestOfflineFinanceTargetRejectsTamperingEvenWithNewByteHash(t *testing.T) {
 			// Simulate a newly supplied byte digest while retaining every independent scope pin.
 			expected := scope
 			expected.ContentSHA256 = acpHash(mutated)
-			got, err := evaluateOfflineFinanceTarget(mutated, expected, rule)
+			got, err := evaluateOfflineFinanceTarget(mutated, expected, ruleRaw, pin)
 			if !errors.Is(err, ErrAuthorityRejected) || !reflect.DeepEqual(got, financeTargetResult{}) {
 				t.Fatalf("tampered candidate accepted: %+v, %v", got, err)
 			}
@@ -198,7 +201,7 @@ func TestOfflineFinanceTargetRejectsTamperingEvenWithNewByteHash(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			expected := scope
 			expected.ContentSHA256 = acpHash(mutated)
-			if _, err := evaluateOfflineFinanceTarget(mutated, expected, rule); !errors.Is(err, ErrAuthorityRejected) {
+			if _, err := evaluateOfflineFinanceTarget(mutated, expected, ruleRaw, pin); !errors.Is(err, ErrAuthorityRejected) {
 				t.Fatalf("malformed content accepted: %v", err)
 			}
 		})

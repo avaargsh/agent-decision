@@ -105,6 +105,7 @@ type financeTargetResult struct {
 	ContentSHA256    string
 	ComparisonDigest string
 	Rule             financeTargetRule
+	RulePin          financeReviewRulePin
 	Reviews          []financeTargetReview
 }
 
@@ -177,12 +178,13 @@ func financeComparisonDigest(d financeTargetDocument, ranked []financeTargetRevi
 // evaluateOfflineFinanceTarget only evaluates private, already replayed
 // candidate bytes against independent scope pins and a reviewed business rule.
 // No public API, ledger record, capability, release, permit or dispatch.
-func evaluateOfflineFinanceTarget(raw []byte, expected financeTargetScope, rule financeTargetRule) (financeTargetResult, error) {
+func evaluateOfflineFinanceTarget(raw []byte, expected financeTargetScope, ruleRaw []byte, rulePin financeReviewRulePin) (financeTargetResult, error) {
 	fail := func() (financeTargetResult, error) {
 		return financeTargetResult{}, fmt.Errorf("%w: invalid private finance candidate", ErrAuthorityRejected)
 	}
-	if rule.Version != financeTargetRuleVersion || rule.MinimumShortfallCents <= 0 || rule.MaxReviews < 1 || rule.MaxReviews > 3 {
-		return financeTargetResult{}, fmt.Errorf("%w: invalid offline finance rule", ErrInvalidRequest)
+	rule, err := validateFinanceReviewRule(ruleRaw, rulePin, expected)
+	if err != nil {
+		return financeTargetResult{}, err
 	}
 	var d financeTargetDocument
 	if len(raw) == 0 || len(raw) > maxFinanceTargetContent || !digestRe.MatchString(expected.ContentSHA256) ||
@@ -273,7 +275,7 @@ func evaluateOfflineFinanceTarget(raw []byte, expected financeTargetScope, rule 
 		return fail()
 	}
 	result := financeTargetResult{Status: "NO_REVIEW_REQUIRED", Reason: "BELOW_REVIEW_THRESHOLD",
-		ContentSHA256: expected.ContentSHA256, ComparisonDigest: d.ComparisonDigest, Rule: rule, Reviews: []financeTargetReview{}}
+		ContentSHA256: expected.ContentSHA256, ComparisonDigest: d.ComparisonDigest, Rule: rule, RulePin: rulePin, Reviews: []financeTargetReview{}}
 	if missing > 0 {
 		result.Status, result.Reason = "ABSTAINED", "INCOMPLETE_ACTUALS"
 		return result, nil
