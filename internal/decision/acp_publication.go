@@ -161,6 +161,24 @@ func acpDigest(v string) bool {
 	return strings.HasPrefix(v, "sha256:") && digestRe.MatchString(strings.TrimPrefix(v, "sha256:"))
 }
 
+// validACPExpectedBinding validates each independently trusted identity field.
+// SubjectID and ActorID are separate identity dimensions and must not be
+// collapsed into an equality constraint.
+func validACPExpectedBinding(expected ACPRunBinding) bool {
+	if !acpUUID.MatchString(expected.RunID) || !acpUUID.MatchString(expected.RunIntentID) ||
+		!acpDigest(expected.RequestDigest) || !acpDigest(expected.ConfigDigest) {
+		return false
+	}
+	for _, id := range []string{expected.TenantID, expected.ProjectID, expected.AgentID,
+		expected.AgentReleaseID, expected.SessionID, expected.SubjectID, expected.ActorID,
+		expected.PolicyRevision} {
+		if !nameRe.MatchString(id) {
+			return false
+		}
+	}
+	return true
+}
+
 // acpObject rejects duplicate decoded keys and excessive nesting, including
 // inside embedded capability schemas. No semantic JSON alias is accepted in
 // signed typed content: an independent re-marshal must equal the exact bytes.
@@ -230,18 +248,7 @@ func VerifyACPPublication(wire []byte, key ed25519.PublicKey, expected ACPRunBin
 	fail := func() (VerifiedACPPublication, error) {
 		return VerifiedACPPublication{}, fmt.Errorf("%w: invalid ACP publication", ErrAuthorityRejected)
 	}
-	if len(key) != ed25519.PublicKeySize || now.IsZero() ||
-		!acpUUID.MatchString(expected.RunID) || !acpUUID.MatchString(expected.RunIntentID) ||
-		!acpDigest(expected.RequestDigest) || !acpDigest(expected.ConfigDigest) {
-		return fail()
-	}
-	for _, id := range []string{expected.TenantID, expected.ProjectID, expected.AgentID, expected.AgentReleaseID,
-		expected.SessionID, expected.SubjectID, expected.ActorID, expected.PolicyRevision} {
-		if !nameRe.MatchString(id) {
-			return fail()
-		}
-	}
-	if expected.ActorID != expected.SubjectID {
+	if len(key) != ed25519.PublicKeySize || now.IsZero() || !validACPExpectedBinding(expected) {
 		return fail()
 	}
 	// HTTP encoder adds a newline; exact field names still checked by
