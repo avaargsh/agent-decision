@@ -41,6 +41,8 @@ go vet ./...
 go run ./cmd/agent-decision
 ```
 
+Install, build, test, and local server failures: [troubleshooting guide](docs/operations/TROUBLESHOOTING.md).
+
 If port 8080 is occupied, run `go run ./cmd/agent-decision --port 8081`. Use
 `--port 0` to select a free port and read the loopback address from the startup log.
 
