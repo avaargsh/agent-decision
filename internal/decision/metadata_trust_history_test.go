@@ -288,11 +288,11 @@ func TestMetadataTrustHistoryPostgresCandidate(t *testing.T) {
 	decisionFence,err:=service.acquireDecisionCatalogFence(ctx)
 	if err!=nil { t.Fatalf("acquire Decision shared migration fence: %v",err) }
 	var migrationLock bool
-	if err:=admin.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71004,1)").Scan(&migrationLock);err!=nil || migrationLock {
+	if err:=db.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71004,1)").Scan(&migrationLock);err!=nil || migrationLock {
 		t.Fatalf("Decision migration acquired exclusive lock during receipt fence: %v",err)
 	}
 	_ = decisionFence.Rollback()
-	if err:=admin.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71004,1)").Scan(&migrationLock);err!=nil || !migrationLock {
+	if err:=db.QueryRowContext(ctx,"SELECT pg_catalog.pg_try_advisory_xact_lock(71004,1)").Scan(&migrationLock);err!=nil || !migrationLock {
 		t.Fatalf("Decision migration lock remained blocked after receipt fence: %v",err)
 	}
 	checkpointFence,_,_,err:=gate.checkpoint.acquireFence(ctx,gate.history)
