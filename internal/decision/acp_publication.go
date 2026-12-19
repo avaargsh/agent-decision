@@ -74,6 +74,38 @@ type acpReleaseContract struct {
 	TenantScoped bool            `json:"tenant_scoped"`
 }
 
+// Independently validate the signed candidate release binding shape; Decision
+// does not interpret it as authority to call an executor.
+type acpToolBinding struct {
+	SchemaVersion     string `json:"schema_version"`
+	CapabilityID      string `json:"capability_id"`
+	CapabilityVersion string `json:"capability_version"`
+	ToolID            string `json:"tool_id"`
+	ToolVersion       string `json:"tool_version"`
+	Audience          string `json:"audience"`
+}
+
+func validACPToolBindings(release acpRelease) bool {
+	if release.SchemaVersion == "acp.release-publication.v1" {
+		return release.ToolBindings == nil
+	}
+	if release.SchemaVersion != "acp.release-publication.v2" || len(release.ToolBindings) != len(release.Capabilities) || len(release.ToolBindings) == 0 {
+		return false
+	}
+	for i, binding := range release.ToolBindings {
+		capability := release.Capabilities[i]
+		if binding.SchemaVersion != "acp.tool-binding.v1" ||
+			binding.CapabilityID != capability.ID || binding.CapabilityVersion != capability.Version ||
+			!nameRe.MatchString(binding.CapabilityID) || !semverRe.MatchString(binding.CapabilityVersion) ||
+			(i > 0 && release.ToolBindings[i-1].CapabilityID >= binding.CapabilityID) ||
+			!nameRe.MatchString(binding.ToolID) || !semverRe.MatchString(binding.ToolVersion) ||
+			!nameRe.MatchString(binding.Audience) {
+			return false
+		}
+	}
+	return true
+}
+
 type acpRelease struct {
 	SchemaVersion  string               `json:"schema_version"`
 	TenantID       string               `json:"tenant_id"`
@@ -86,6 +118,7 @@ type acpRelease struct {
 	ExpiresAt      time.Time            `json:"expires_at"`
 	Services       []string             `json:"services"`
 	Capabilities   []acpReleaseContract `json:"capabilities"`
+	ToolBindings   []acpToolBinding     `json:"tool_bindings,omitempty"`
 }
 
 type acpContext struct {
@@ -126,6 +159,24 @@ func acpHash(b []byte) string {
 
 func acpDigest(v string) bool {
 	return strings.HasPrefix(v, "sha256:") && digestRe.MatchString(strings.TrimPrefix(v, "sha256:"))
+}
+
+// validACPExpectedBinding validates each independently trusted identity field.
+// SubjectID and ActorID are separate identity dimensions and must not be
+// collapsed into an equality constraint.
+func validACPExpectedBinding(expected ACPRunBinding) bool {
+	if !acpUUID.MatchString(expected.RunID) || !acpUUID.MatchString(expected.RunIntentID) ||
+		!acpDigest(expected.RequestDigest) || !acpDigest(expected.ConfigDigest) {
+		return false
+	}
+	for _, id := range []string{expected.TenantID, expected.ProjectID, expected.AgentID,
+		expected.AgentReleaseID, expected.SessionID, expected.SubjectID, expected.ActorID,
+		expected.PolicyRevision} {
+		if !nameRe.MatchString(id) {
+			return false
+		}
+	}
+	return true
 }
 
 // acpObject rejects duplicate decoded keys and excessive nesting, including
@@ -197,18 +248,7 @@ func VerifyACPPublication(wire []byte, key ed25519.PublicKey, expected ACPRunBin
 	fail := func() (VerifiedACPPublication, error) {
 		return VerifiedACPPublication{}, fmt.Errorf("%w: invalid ACP publication", ErrAuthorityRejected)
 	}
-	if len(key) != ed25519.PublicKeySize || now.IsZero() ||
-		!acpUUID.MatchString(expected.RunID) || !acpUUID.MatchString(expected.RunIntentID) ||
-		!acpDigest(expected.RequestDigest) || !acpDigest(expected.ConfigDigest) {
-		return fail()
-	}
-	for _, id := range []string{expected.TenantID, expected.ProjectID, expected.AgentID, expected.AgentReleaseID,
-		expected.SessionID, expected.SubjectID, expected.ActorID, expected.PolicyRevision} {
-		if !nameRe.MatchString(id) {
-			return fail()
-		}
-	}
-	if expected.ActorID != expected.SubjectID {
+	if len(key) != ed25519.PublicKeySize || now.IsZero() || !validACPExpectedBinding(expected) {
 		return fail()
 	}
 	// HTTP encoder adds a newline; exact field names still checked by
@@ -236,7 +276,7 @@ func VerifyACPPublication(wire []byte, key ed25519.PublicKey, expected ACPRunBin
 	}
 	var release acpRelease
 	if !decodeACP(p.CapabilityContent, maxACPReleaseBytes, &release, true) ||
-		release.SchemaVersion != "acp.release-publication.v1" ||
+		!validACPToolBindings(release) ||
 		release.TenantID != expected.TenantID || release.ProjectID != expected.ProjectID ||
 		release.AgentID != expected.AgentID || release.AgentReleaseID != expected.AgentReleaseID ||
 		release.PolicyRevision != expected.PolicyRevision || !semverRe.MatchString(release.CatalogVersion) ||
