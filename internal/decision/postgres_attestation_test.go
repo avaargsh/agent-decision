@@ -556,6 +556,8 @@ func TestCatalogAttestationStableDuringTriggerRestoreAndSameSchemaDDL(t *testing
 	go func() {
 		defer wg.Done()
 		defer func() {
+			catalogGate.Lock()
+			defer catalogGate.Unlock()
 			if _, err := admin.ExecContext(context.Background(), originalFunction); err != nil {
 				select {
 				case errs <- fmt.Errorf("restore trigger function during cleanup: %w", err):

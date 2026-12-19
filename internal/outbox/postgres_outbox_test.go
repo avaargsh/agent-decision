@@ -829,6 +829,10 @@ func TestPostgresOutboxTruncateGuardRestoreUnderSameSchemaDDL(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer func() {
+			// Readers can outlive the restore worker. Cleanup DDL must use
+			// the same gate as intentional mutations, including on success.
+			catalogGate.Lock()
+			defer catalogGate.Unlock()
 			_, _ = db.ExecContext(context.Background(), "DROP TRIGGER IF EXISTS decision_records_no_truncate ON decision_records")
 			_, _ = db.ExecContext(context.Background(), restoreTrigger)
 		}()
@@ -1060,6 +1064,8 @@ func TestPostgresOutboxHandlerRestoreUnderSameSchemaDDL(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer func() {
+			catalogGate.Lock()
+			defer catalogGate.Unlock()
 			if originalFunction != "" {
 				_, _ = db.ExecContext(context.Background(), originalFunction)
 			}

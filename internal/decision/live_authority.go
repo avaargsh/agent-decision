@@ -73,7 +73,11 @@ func (r RuntimeDecisionAuthority) acpBinding() ACPRunBinding {
 }
 
 func (r RuntimeDecisionAuthority) valid(tenant, runID, invocation string) bool {
-	if r.SchemaVersion != "runtime.decision-authority.v1" || r.TenantID != tenant ||
+	return r.validSchema("runtime.decision-authority.v1", tenant, runID, invocation)
+}
+
+func (r RuntimeDecisionAuthority) validSchema(schema, tenant, runID, invocation string) bool {
+	if r.SchemaVersion != schema || r.TenantID != tenant ||
 		r.RunID != runID || r.InvocationID != invocation || r.TurnID != invocation ||
 		r.WorkflowID != "agent-run/v1/"+runID || r.Status != "RUNNING" ||
 		r.BreakerState != "CLOSED" || r.BreakerEpoch < 1 || r.BreakerVersion < 1 ||
