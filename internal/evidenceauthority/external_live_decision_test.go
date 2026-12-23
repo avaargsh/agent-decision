@@ -51,6 +51,11 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		t.Helper()
 		b,err:=os.ReadFile(required(name)); if err!=nil{t.Fatal(err)}; return b
 	}
+	// Report a failed independent subprocess immediately to the test controller;
+	// never interpret that marker as a successful result or authority.
+	if dir:=os.Getenv("DECISION_LIVE_RUNTIME_CONTINUATION_DIR");os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1"&&filepath.IsAbs(dir){
+		defer func(){if t.Failed(){_ = os.WriteFile(filepath.Join(dir,"decision-fixture-failed"),[]byte("failed"),0600)}}()
+	}
 	ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute)
 	defer cancel()
 	tenant,runID,invocation:=required("DECISION_LIVE_TENANT"),required("DECISION_LIVE_RUN"),required("DECISION_LIVE_INVOCATION")
@@ -183,6 +188,8 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	}
 	var refs []decision.EvidenceRef
 	var revoke func()
+	var metricsProm string
+	var checkPostPermitRead func()
 	for _,kind:=range []string{"metrics","logs","change"}{
 		schema:=newSchema("source_"+kind)
 		if err:=Install(ctx,admin,schema);err!=nil{t.Fatal(err)}
@@ -198,7 +205,8 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 			scope.MaxAge=5*time.Minute
 			scope.MaxLifetime=3*time.Minute
 			id:="spiffe://evidence.example/"+kind
-			ref, origin:=runActualSLISource(t,ctx,service.URL,scope,localDSNs[pubDB],localDSNs[readerDB],pubDB,readerDB,schema,pub,key,issue(id,true),read("DECISION_LIVE_CLIENT_CA"),roots,clientCert)
+			ref, origin, prom, checkRead:=runActualSLISource(t,ctx,service.URL,scope,localDSNs[pubDB],localDSNs[readerDB],pubDB,readerDB,schema,pub,key,issue(id,true),read("DECISION_LIVE_CLIENT_CA"),roots,clientCert)
+			metricsProm,checkPostPermitRead=prom,checkRead
 			cfg.Evidence=append(cfg.Evidence,decision.EvidenceAuthorityPin{Endpoint:decision.AuthorityEndpoint{Origin:origin,SPIFFEID:id},Scope:scope,PublicKey:pub})
 			refs=append(refs,ref)
 			revoker,err:=New(revDB,schema,scope,pub);if err!=nil{t.Fatal(err)}
@@ -480,7 +488,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 				t.Helper()
 				boundConfig := os.Getenv("DECISION_LIVE_GUARD_BOUND_CONFIG")
 				timeout := "35s"
-				if boundConfig != "" && expect != "postflight" { timeout = "60s" }
+				if boundConfig != "" && expect != "postflight" { timeout = "60s"; if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1" { timeout="110s" } }
 				cmd := exec.CommandContext(ctx, executable, "-test.v", "-test.run=^TestExternalLiveComposedRunVerifier$", "-test.timeout="+timeout)
 				cmd.Env = []string{"PATH="+os.Getenv("PATH"), "HOME="+os.Getenv("HOME"),
 					"GUARD_EXTERNAL_LIVE_COMPOSED=1", "GUARD_COMPOSED_EXPECT="+expect,
@@ -515,6 +523,10 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 					cmd.Env = append(cmd.Env, "GUARD_COMPOSED_"+name+"="+value)
 				}
 				if boundConfig != "" && expect != "postflight" {
+					if expect=="verified" && os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1" {
+						if metricsProm=="" || checkPostPermitRead==nil {t.Fatal("post-Permit actual metric source missing")}
+						cmd.Env=append(cmd.Env,"GUARD_COMPOSED_METRICS_PROM="+metricsProm)
+					}
 					if !filepath.IsAbs(boundConfig) { t.Fatal("absolute restricted bound fixture required") }
 					subject, actor := os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_SUBJECT"), os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_ACTOR")
 					if subject == "" || actor == "" { t.Fatal("missing independent ACP admission identity") }
@@ -592,6 +604,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	if runExternalGuard != nil { runExternalGuard("verified") }
 	if runComposedGuard != nil {
 		runComposedGuard("verified")
+		if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1" { if checkPostPermitRead==nil {t.Fatal("missing actual metric check")}; checkPostPermitRead() }
 		runComposedGuard("postflight")
 	}
 	if err := admin.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM "+schema+".decision_records),(SELECT count(*) FROM "+schema+".outbox_events)").Scan(&rows, &events); err != nil || rows != 1 || events != 1 {

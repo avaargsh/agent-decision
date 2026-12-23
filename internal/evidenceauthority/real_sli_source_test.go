@@ -32,7 +32,7 @@ import (
 // evidence provenance, not Guard tool execution, approval or a Permit.
 func runActualSLISource(t *testing.T, ctx context.Context, workload string, scope decision.EvidenceSourceScope,
 	pubDSN, readDSN string, pubDB, readDB *sql.DB, schema string, pub ed25519.PublicKey, key ed25519.PrivateKey,
-	serverCert tls.Certificate, clientCA []byte, roots *x509.CertPool, clientCert tls.Certificate) (decision.EvidenceRef, string) {
+	serverCert tls.Certificate, clientCA []byte, roots *x509.CertPool, clientCert tls.Certificate) (decision.EvidenceRef, string, string, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -114,7 +114,7 @@ func runActualSLISource(t *testing.T, ctx context.Context, workload string, scop
 	// Real fixture traffic continuously exercises the same isolated checkout
 	// service; the metrics path reports actual observed latency and counter.
 	loadCtx, stopLoad := context.WithCancel(ctx)
-	defer stopLoad()
+
 	loadDone := make(chan struct{})
 	go func() {
 		defer close(loadDone)
@@ -133,13 +133,13 @@ func runActualSLISource(t *testing.T, ctx context.Context, workload string, scop
 			}
 		}
 	}()
-	defer func() { stopLoad(); <-loadDone }()
+	t.Cleanup(func() { stopLoad(); <-loadDone })
 	promPort := freePort()
 	prom := fmt.Sprintf("http://127.0.0.1:%d", promPort)
 	queryLog := filepath.Join(dir, "query.jsonl")
 	promFile := write("prom.yml", []byte(fmt.Sprintf("global:\n  scrape_interval: 1s\n  query_log_file: %s\nscrape_configs:\n- job_name: checkout\n  metrics_path: /sli-metrics\n  static_configs:\n  - targets: ['%s']\n", queryLog, strings.TrimPrefix(workload, "http://"))))
 	stopProm := start(os.Getenv("DECISION_LIVE_SLI_PROM_BIN"), "prom", "--config.file="+promFile, "--storage.tsdb.path="+filepath.Join(dir, "tsdb"), "--web.listen-address="+strings.TrimPrefix(prom, "http://"))
-	defer stopProm()
+
 	h := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}}
 	wait(func() bool {
 		response, err := h.Get(prom + "/api/v1/query?query=" + url.QueryEscape("checkout_request_latency_seconds"))
@@ -194,8 +194,10 @@ func runActualSLISource(t *testing.T, ctx context.Context, workload string, scop
 	}
 	// Stop source workload read and Prometheus after immutable source commit.
 	// The independent reader only accesses the PostgreSQL registry.
-	stopLoad()
-	stopProm()
+	if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") != "1" {
+		stopLoad()
+		stopProm()
+	}
 	var chain []byte
 	for _, der := range serverCert.Certificate {
 		chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
@@ -237,5 +239,14 @@ func runActualSLISource(t *testing.T, ctx context.Context, workload string, scop
 		t.Fatal("actual isolated workload SLI did not report the known latency fault")
 	}
 	t.Logf("SAME_RUN_ACTUAL_SLI_SOURCE_PASS run=%s metrics=3 status=UNHEALTHY registry=independent_process", scope.RunID)
-	return ref, origin
+	checkRead := func() {
+		t.Helper()
+		final, err := os.ReadFile(queryLog)
+		if err != nil || !bytes.HasPrefix(final, after) || bytes.Count(final[len(after):], []byte("\n")) != 1 ||
+			!bytes.Contains(final[len(after):], []byte("max(checkout_request_latency_seconds)")) {
+			t.Fatal("expected exactly one new fixed Prometheus query after Permit")
+		}
+		t.Logf("SAME_RUN_ACTUAL_POST_PERMIT_QUERY_PASS run=%s post_permit_queries=1", scope.RunID)
+	}
+	return ref, origin, prom, checkRead
 }
