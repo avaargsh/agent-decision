@@ -22,10 +22,18 @@ func main() {
 	defer stop()
 
 	trusted := flag.String("trusted-turn-config", "", "owner-private isolated local trusted-turn configuration (explicit opt-in)")
+	source := flag.String("trusted-source-config", "", "owner-private isolated source collection or read configuration (explicit opt-in)")
 	port := flag.Int("port", 8080, "loopback HTTP port (0 chooses a free port)")
 	flag.Parse()
-	if *port < 0 || *port > 65535 || flag.NArg() != 0 {
-		log.Fatal("usage: agent-decision [-port 0..65535] [-trusted-turn-config FILE]")
+	if *port < 0 || *port > 65535 || flag.NArg() != 0 || (*trusted != "" && *source != "") {
+		log.Fatal("usage: agent-decision [-port 0..65535] [-trusted-turn-config FILE | -trusted-source-config FILE]")
+	}
+
+	if *source != "" {
+		if err := runTrustedSource(ctx, *source, *port, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))

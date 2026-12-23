@@ -114,3 +114,149 @@ issue an EngageGuard Permit, invoke a model or execute an MCP action.
 The optional `DECISION_TRUSTED_TURN_BIN` in the cross-repository live fixture
 exercises this actual executable against independently authenticated authority
 services and disposable PostgreSQL, not a replacement mock Decision handler.
+
+### Isolated independent metrics source (local development)
+
+The existing independent evidence registry can now be operated through the
+same binary. This is a **source-owned observation**, not an Agent tool grant,
+an ACP publication authority, a Guard Permit, or a protected effect. The
+configured source owner supplies a reviewed Run/service scope and fixed queries;
+the caller of an Agent cannot select them. The supported source is the
+existing SRE Agent Go `verify-sli` collector with a numeric loopback Prometheus
+endpoint. It does not replicate the collector or its SLI evaluator.
+
+Two separate invocations use separate owner-private configurations:
+
+- `agent-decision -trusted-source-config /private/collect.json` runs one
+  bounded observation, signs the exact collector output with the independent
+  source key, and inserts it into the existing append-only registry.
+- `agent-decision -port 8447 -trusted-source-config /private/read.json`
+  hosts the existing `POST /internal/v1/evidence:read` endpoint under TLS 1.3
+  mutual authentication. The reader has the pinned public key, **not** the
+  signing key. It checks the exact Decision SPIFFE principal, expected
+  reference, source scope, current revocation and freshness.
+
+Only a disposable local PostgreSQL database with name beginning
+`decision_source_` and a separately owned existing schema beginning
+`source_` are accepted. The source migration owner must first provision the
+existing `evidenceauthority.Install` schema (see the real integration fixture);
+the binary never creates or upgrades a database, grants access, approves
+actions, or bootstraps a production source. Use independent dedicated
+`source_*` LOGINs with actual OID pins, no elevated role flags, inherited
+memberships, database/schema/table ownership, CREATE privileges or delegated grant options. Expected grants:
+
+- Publisher: schema USAGE; SELECT on both registry tables; INSERT only on
+  `evidence_publications`.
+- Reader: schema USAGE; SELECT only on both tables.
+- Revoker: separately provisioned, uses existing append-only
+  `Registry.Revoke`; never serves the read endpoint or holds the source
+  signing key.
+
+The local publisher rechecks its LOGIN and ACLs after collection and before
+publication. The local reader checks its login and expected table/schema
+privileges on each valid peer/request before reading the registry. These checks are not
+complete production PostgreSQL catalog/cluster attestation. Configure
+`postgres://source_reader:...@127.0.0.1:5432/decision_source_dev?sslmode=disable`
+only for disposable loopback testing, and use mode 0600 config/key files.
+
+The shared JSON fields in both configurations are:
+
+```json
+{
+  "schema": "source_payments",
+  "dsn": "postgres://source_publisher:LOCAL_PASSWORD@127.0.0.1:5432/decision_source_dev?sslmode=disable",
+  "login": {"Database":"decision_source_dev","RoleName":"source_publisher","RoleOID":12345},
+  "scope": {
+    "TenantID":"tenant-a","AgentID":"sre-agent",
+    "RunID":"11111111-1111-4111-8111-111111111111",
+    "Service":"payments","ResourceRef":"service:payments",
+    "SourceID":"payments-sli","Source":"sre-agent-prometheus-sli",
+    "SourceVersion":"1.0.0","EvidenceType":"metrics","SchemaVersion":"1.0.0",
+    "MaxAge":60000000000,"MaxLifetime":120000000000
+  },
+  "public_key":"BASE64_OF_THE_INDEPENDENT_RAW_32_BYTE_ED25519_PUBLIC_KEY"
+}
+```
+
+The actual operator provisions the Run/scope and role OID; the values above are
+examples only. Durations in `scope` use Go's JSON nanoseconds. The collector
+configuration additionally includes `collect_sli`:
+
+```json
+{
+  "binary":"/private/trusted/sre-agent",
+  "binary_sha256":"REPLACE_WITH_64_LOWERCASE_HEX_DIGEST",
+  "signing_key":"/private/source-ed25519.key",
+  "reference":"payments-sli-observation-1",
+  "reference_out":"/private/isolated-output/ref.json",
+  "prometheus":"http://127.0.0.1:9090",
+  "latency_query":"max(checkout_request_latency_seconds)",
+  "traffic_query":"sum(rate(checkout_requests_total[5s]))",
+  "age_query":"max(time()-timestamp(checkout_request_latency_seconds))",
+  "max_latency_seconds":0.05,
+  "min_traffic_rps":0.1,
+  "max_sample_age_seconds":10,
+  "window_seconds":4,"step_seconds":1
+}
+```
+
+Use the independently verified raw 64-byte Ed25519 private key file matching
+the pinned public key (not PEM), the trusted, SHA-256-pinned installed binary (the Linux process executes the verified inode through an inherited file descriptor rather than resolving the path again),
+and a fresh output path in an operator-controlled 0700 directory. The source
+owner must verify that the Prometheus origin, service identity and queries
+actually correspond to the reviewed source scope. Do not use shared or
+production metric endpoints. Scope validity is not a Run execution grant.
+
+The reader configuration uses its own actual reader LOGIN pin and has a
+`read` object instead of `collect_sli`, with
+`peer`, `server_cert`, `server_key` and `client_ca`. Do not provide the
+private signing key or collector settings to the reader. Use the existing
+Decision `EvidenceAuthorityPin` configuration for the exact reader HTTPS
+origin, server SPIFFE, source public key and source scope.
+
+Observation receipt checks include exact three queries, window/step and
+thresholds, finite configured values, raw-response digests and a healthy or
+unhealthy completed collector result. UNKNOWN is not signed or published. A
+create-only, synced local attempt marker precedes any actual source request.
+The exact reference is synced before registry insertion. If commit/ACK is
+uncertain, query the independently authenticated reader with that **exact
+saved reference**; a file alone is not a proof. Reusing an existing source
+reference (including a revoked one) is refused before collection. Do not
+remove the marker or automatically retry; a new explicitly reviewed
+observation requires a new reference and output. This is local one-shot
+reservation and immutable publication, not cross-host exactly-once execution.
+
+Real native acceptance (run without production credentials): use a freshly
+provisioned local PostgreSQL 16 database `decision_source_fixture`, build both
+this binary and the exact SRE Agent `88f8b062210f7aa720dcbe7f367449bce7a33aeb`
+Go CLI with Go 1.27.5, and supply independently verified official Prometheus
+3.17.0 Linux amd64 executable (archive SHA-256
+`9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427`):
+
+```sh
+go build -trimpath -o /private/agent-decision ./cmd/agent-decision
+DECISION_SOURCE_FIXTURE_DSN='postgres://postgres:LOCAL_ONLY@127.0.0.1:5432/decision_source_fixture?sslmode=disable' \
+DECISION_SOURCE_BINARY=/private/agent-decision \
+DECISION_SOURCE_SRE_BIN=/private/sre-agent \
+DECISION_SOURCE_PROM_BIN=/private/prometheus \
+go test -race -count=1 -v -run '^TestLocalSourceBinaryRealSLIRegistry$' ./cmd/agent-decision
+```
+
+The test provisions only isolated source roles/schema and a disposable
+exporter, scrapes actual Prometheus samples with the native collector,
+checks source bytes against known fixture values, recovers the exact proof
+through a restarted independently authenticated read process, and rejects
+actual ACL drift, wrong peer, foreign Run, revoked reference, actual
+Prometheus outage, and repeated collection. The final result is one immutable publication plus one revocation.
+No production data, access, remediation or model inference is performed.
+
+The existing cross-repository Golden Path may additionally opt into the native
+SLI source using the exact SRE and official Prometheus binaries. The real
+recovered Runtime Run/Turn supplies the source scope; actual latency and
+request-rate metrics are scraped from the same deliberately failing isolated
+checkout service. Separate publisher/reader processes use the existing source
+registry. Logs and change observations retain their original separately scoped
+HTTP fixture capture. Decision recovery and the four independent Guard
+authorities verify the actual signed source proof, and source revocation denies
+fresh verification. This is pre-Decision source evidence, not an executed
+post-Decision MCP tool or a Permit.
