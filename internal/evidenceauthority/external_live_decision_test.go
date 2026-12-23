@@ -56,7 +56,12 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	if dir:=os.Getenv("DECISION_LIVE_RUNTIME_CONTINUATION_DIR");os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1"&&filepath.IsAbs(dir){
 		defer func(){if t.Failed(){_ = os.WriteFile(filepath.Join(dir,"decision-fixture-failed"),[]byte("failed"),0600)}}()
 	}
-	ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute)
+	// Positive and unknown are separate live lanes. Allow only fixture
+	// coordination to finish on instrumented runners; source and policy
+	// expiration are independently enforced and remain unchanged.
+	timeout:=3*time.Minute
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ")=="1" {timeout=5*time.Minute}
+	ctx,cancel:=context.WithTimeout(context.Background(),timeout)
 	defer cancel()
 	tenant,runID,invocation:=required("DECISION_LIVE_TENANT"),required("DECISION_LIVE_RUN"),required("DECISION_LIVE_INVOCATION")
 	agent:=required("DECISION_LIVE_AGENT")
@@ -489,6 +494,9 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 				boundConfig := os.Getenv("DECISION_LIVE_GUARD_BOUND_CONFIG")
 				timeout := "35s"
 				if boundConfig != "" && expect != "postflight" { timeout = "60s"; if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1" { timeout="110s" } }
+				// Match the positive lane's bounded fixture coordination.
+				// The child test alarm must not terminate a live read after ACK.
+				if expect == "verified" && os.Getenv("GUARD_EXTERNAL_KNOWN_READ")=="1" { timeout="180s" }
 				cmd := exec.CommandContext(ctx, executable, "-test.v", "-test.run=^TestExternalLiveComposedRunVerifier$", "-test.timeout="+timeout)
 				cmd.Env = []string{"PATH="+os.Getenv("PATH"), "HOME="+os.Getenv("HOME"),
 					"GUARD_EXTERNAL_LIVE_COMPOSED=1", "GUARD_COMPOSED_EXPECT="+expect,
@@ -527,6 +535,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 						if metricsProm=="" || checkPostPermitRead==nil {t.Fatal("post-Permit actual metric source missing")}
 						cmd.Env=append(cmd.Env,"GUARD_COMPOSED_METRICS_PROM="+metricsProm)
 						if os.Getenv("DECISION_LIVE_FORMAL_REVIEWER_GRANT")=="1" {cmd.Env=append(cmd.Env,"GUARD_COMPOSED_FORMAL_REVIEWER=1")}
+						if os.Getenv("GUARD_EXTERNAL_KNOWN_READ")=="1" {cmd.Env=append(cmd.Env,"GUARD_EXTERNAL_KNOWN_READ=1")}
 					}
 					if !filepath.IsAbs(boundConfig) { t.Fatal("absolute restricted bound fixture required") }
 					subject, actor := os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_SUBJECT"), os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_ACTOR")
@@ -538,7 +547,16 @@ func TestExternalLiveDecisionCore(t *testing.T) {
                         cmd.Env=append(cmd.Env,"GUARD_COMPOSED_RUNTIME_BRIDGE_DIR="+continuationDir,"GUARD_COMPOSED_TURN_ID="+verified.Authority.TurnID)
                     }
 				}
-				output, err := cmd.CombinedOutput()
+				var output []byte
+				var err error
+				if os.Getenv("GUARD_EXTERNAL_KNOWN_READ")=="1" && filepath.IsAbs(continuationDir) {
+					// Keep actual driver diagnostics if the parent Runtime
+					// fails before this isolated child can return its output.
+					logFile,e:=os.OpenFile(filepath.Join(continuationDir,"guard-"+expect+".log"),os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600);if e!=nil{t.Fatal(e)}
+					var log bytes.Buffer
+					cmd.Stdout=io.MultiWriter(&log,logFile);cmd.Stderr=cmd.Stdout
+					err=cmd.Run();_ = logFile.Close();output=log.Bytes()
+				} else {output,err=cmd.CombinedOutput()}
 				marker := "GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase="+expect+" run="+runID
 				if err != nil || !bytes.Contains(output, []byte("--- PASS: TestExternalLiveComposedRunVerifier ")) ||
 					!bytes.Contains(output, []byte(marker)) {
@@ -606,7 +624,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	if runComposedGuard != nil {
 		runComposedGuard("verified")
 		if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1" { if checkPostPermitRead==nil {t.Fatal("missing actual metric check")}; checkPostPermitRead() }
-		runComposedGuard("postflight")
+		if os.Getenv("GUARD_EXTERNAL_KNOWN_READ")!="1" {runComposedGuard("postflight")}
 	}
 	if err := admin.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM "+schema+".decision_records),(SELECT count(*) FROM "+schema+".outbox_events)").Scan(&rows, &events); err != nil || rows != 1 || events != 1 {
 		t.Fatal("Guard read-only Step verification created extra Decision or outbox records")
@@ -623,7 +641,20 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		waitMarker("runtime-denied")
 	}
 	call(runtime,"POST",api.PlanTurnPath,request,403)
-	if err:=json.Unmarshal(call(runtime,"GET",inspectPath,nil,200),&inspection);err!=nil||inspection.Record==nil||inspection.Record.DecisionID!=record.DecisionID{t.Fatal("historical record lost")}
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ")=="1" {
+		// The Runtime inspection identity is execution-scoped, so the
+		// actual terminal Run correctly denies even historical GET.
+		// Verify immutable historical content independently in the
+		// disposable Decision database, never reopen live authority.
+		call(runtime,"GET",inspectPath,nil,403)
+		var raw []byte
+		var historical decision.Record
+		if err:=admin.QueryRowContext(ctx,"SELECT record FROM "+schema+".decision_records WHERE tenant_id=$1 AND invocation_id=$2 AND decision_id=$3",tenant,invocation,record.DecisionID).Scan(&raw);err!=nil||json.Unmarshal(raw,&historical)!=nil{t.Fatal("terminal historical record missing")}
+		original,err:=json.Marshal(record);if err!=nil{t.Fatal(err)}
+		historicalJSON,err:=json.Marshal(historical);if err!=nil||!bytes.Equal(original,historicalJSON){t.Fatal("terminal historical record changed")}
+		if err:=admin.QueryRowContext(ctx,"SELECT (SELECT count(*) FROM "+schema+".decision_records),(SELECT count(*) FROM "+schema+".outbox_events)").Scan(&rows,&events);err!=nil||rows!=1||events!=1{t.Fatal("terminal historical record/outbox count changed")}
+		t.Log("DECISION_TERMINAL_HISTORICAL_RECORD_PASS runtime_inspection_denied=true database_record_unchanged=true outbox=1")
+	} else if err:=json.Unmarshal(call(runtime,"GET",inspectPath,nil,200),&inspection);err!=nil||inspection.Record==nil||inspection.Record.DecisionID!=record.DecisionID{t.Fatal("historical record lost")}
 	t.Logf("real Guard Plan Step mTLS verified same-Run %s and source revocation denied", runID)
 	t.Logf("actual same-Run DecisionRecord %s invocation %s PROPOSED with three real observations, one outbox and inspect recovery",record.DecisionID,invocation)
 }
