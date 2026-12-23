@@ -109,6 +109,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		t.Cleanup(func(){if _,err:=admin.Exec("DROP SCHEMA "+schema+" CASCADE");err!=nil{t.Error("schema cleanup failed")}})
 		return schema
 	}
+	localDSNs:=map[*sql.DB]string{}
 	login:=func(schema,kind string,grants []string)*sql.DB{
 		t.Helper()
 		var random [16]byte
@@ -123,6 +124,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		for _,g:=range grants{sqlRun("GRANT "+g+" TO "+name)}
 		cfg:=base.Copy();cfg.User=name;cfg.Password=password;cfg.RuntimeParams["search_path"]=schema+", pg_catalog, pg_temp"
 		db:=stdlib.OpenDB(*cfg);t.Cleanup(func(){_ = db.Close()})
+		if u,err:=url.Parse(dsn);err==nil {u.User=url.UserPassword(name,password);u.RawQuery="sslmode=disable";localDSNs[db]=u.String()}
 		if err:=db.PingContext(ctx);err!=nil{t.Fatal("independent database LOGIN unavailable")}
 		return db
 	}
@@ -208,11 +210,17 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	authority,err:=decision.NewLiveAuthority(cfg);if err!=nil{t.Fatal(err)}
 	store:=decision.NewPostgresStore(app)
 	const runtimeCaller="spiffe://example.org/runtime-worker"
+	const guardCaller="spiffe://example.org/ns/guard/sa/engageguard"
 	handler,err:=api.NewTrustedTurnHandler(store,authority,runtimeCaller,func(ctx context.Context)error{
 		return decision.VerifyInstalledCatalogInSchema(ctx,att,schema)
 	})
 	if err!=nil{t.Fatal(err)}
-	server:=listen(handler,"spiffe://example.org/decision-api",inboundRoots)
+	serverURL,guardServerURL:="",""
+	restartTrusted:=func(){}
+	if binary:=os.Getenv("DECISION_TRUSTED_TURN_BIN");binary!=""{
+		dispatcher:=login(schema,"decision_dispatch",nil)
+		serverURL,guardServerURL,restartTrusted=runTrustedDecisionBinary(t,ctx,binary,schema,cfg,localDSNs[app],localDSNs[att],app,att,dispatcher,append(pem,certpem.EncodeToMemory(&certpem.Block{Type:"CERTIFICATE",Bytes:der})...),certpem.EncodeToMemory(&certpem.Block{Type:"CERTIFICATE",Bytes:der}),clientCert,issue("spiffe://example.org/decision-api",true),issue(runtimeCaller,false),issue("spiffe://example.org/decision-guard-api",true),issue(guardCaller,false))
+	}else{serverURL=listen(handler,"spiffe://example.org/decision-api",inboundRoots).URL}
 	makeClient:=func(id string)*http.Client{
 		h:=&http.Client{Timeout:40*time.Second,Transport:&http.Transport{TLSClientConfig:&tls.Config{MinVersion:tls.VersionTLS13,RootCAs:inboundRoots,
 			Certificates:[]tls.Certificate{issue(id,false)}}}}
@@ -224,7 +232,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		t.Helper()
 		var b []byte;var err error
 		if value!=nil{b,err=json.Marshal(value);if err!=nil{t.Fatal(err)}}
-		req,err:=http.NewRequestWithContext(ctx,method,server.URL+path,bytes.NewReader(b));if err!=nil{t.Fatal(err)}
+		req,err:=http.NewRequestWithContext(ctx,method,serverURL+path,bytes.NewReader(b));if err!=nil{t.Fatal(err)}
 		req.Header.Set("Content-Type","application/json")
 		req.Header.Set("X-Forwarded-Client-Cert",runtimeCaller)
 		res,err:=client.Do(req);if err!=nil{t.Fatal(err)}
@@ -238,6 +246,15 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	// Revalidation is read-only and must never create a DecisionRecord.
 	verifyPath := inspectPath + "/verify"
 	call(runtime, "GET", verifyPath, nil, 404)
+	if os.Getenv("DECISION_TRUSTED_TURN_BIN")!="" {
+		var attLogin string
+		if err:=att.QueryRowContext(ctx,"SELECT session_user").Scan(&attLogin);err!=nil{t.Fatal(err)}
+		sqlRun("GRANT SELECT ON "+schema+".decision_records TO "+attLogin)
+		call(runtime,"GET",verifyPath,nil,http.StatusServiceUnavailable)
+		sqlRun("REVOKE SELECT ON "+schema+".decision_records FROM "+attLogin)
+		call(runtime,"GET",verifyPath,nil,http.StatusNotFound)
+		t.Log("TRUSTED_DECISION_ATTESTOR_ACL_DRIFT_DENIED")
+	}
 	call(makeClient("spiffe://example.org/agent"), "GET", verifyPath, nil, 401)
 	call(makeClient("spiffe://example.org/agent"),"POST",api.PlanTurnPath,request,401)
 	bad:=request;bad.Evidence=append([]decision.EvidenceRef{},refs...);bad.Evidence[0].SHA256=strings.Repeat("a",64)
@@ -251,13 +268,14 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	lostClient := &http.Client{Transport: lost, Timeout: 40 * time.Second}
 	rawRequest, err := json.Marshal(request)
 	if err != nil { t.Fatal(err) }
-	plan, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+api.PlanTurnPath, bytes.NewReader(rawRequest))
+	plan, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL+api.PlanTurnPath, bytes.NewReader(rawRequest))
 	if err != nil { t.Fatal(err) }
 	plan.Header.Set("Content-Type", "application/json")
 	plan.GetBody = nil
 	if res, err := lostClient.Do(plan); err == nil || res != nil || !lost.dropped || lost.calls != 1 {
 		t.Fatalf("real committed response loss was not observed: %v calls=%d", err, lost.calls)
 	}
+	restartTrusted()
 	if err:=json.Unmarshal(call(runtime,"GET",inspectPath,nil,200),&inspection);err!=nil||inspection.Status!="FOUND"||inspection.Record==nil{
 		t.Fatal("committed DecisionRecord not independently recoverable")
 	}
@@ -339,7 +357,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		}
 		writeFixture("worker-cert.pem", workerCert)
 		writeFixture("decision-ca.pem", certpem.EncodeToMemory(&certpem.Block{Type: "CERTIFICATE", Bytes: der}))
-		writeFixture("origin", []byte(server.URL))
+		writeFixture("origin", []byte(serverURL))
 		// The original DecisionRecord and Outbox are both committed, the
 		// source-backed fresh verifier has checked exact Plan/Step/Breaker,
 		// and the separate Guard client has returned. Only now may the
@@ -350,12 +368,11 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	// A distinct Guard mTLS workload, not the Runtime caller, verifies the
 	// exact immutable Decision Plan/Step against the SAME recovered Run. The
 	// request never supplies a tenant, identity grant or executable Permit.
-	const guardCaller = "spiffe://example.org/ns/guard/sa/engageguard"
-	guardHandler, err := api.NewTrustedGuardPlanHandler(store, authority, guardCaller, tenant, func(ctx context.Context) error {
-		return decision.VerifyInstalledCatalogInSchema(ctx, att, schema)
-	})
-	if err != nil { t.Fatal(err) }
-	guardServer := listen(guardHandler, "spiffe://example.org/decision-guard-api", inboundRoots)
+	if guardServerURL=="" {
+		guardHandler,err:=api.NewTrustedGuardPlanHandler(store,authority,guardCaller,tenant,func(ctx context.Context)error{return decision.VerifyInstalledCatalogInSchema(ctx,att,schema)})
+		if err!=nil{t.Fatal(err)}
+		guardServerURL=listen(guardHandler,"spiffe://example.org/decision-guard-api",inboundRoots).URL
+	}
 	guardClient := makeClient(guardCaller)
 	guardStep := record.Plan.Steps[0]
 	guardReq := decision.GuardPlanStepRequest{
@@ -401,7 +418,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 				"PATH="+os.Getenv("PATH"), "HOME="+os.Getenv("HOME"),
 				"GUARD_EXTERNAL_LIVE_PLAN=1",
 				"GUARD_LIVE_EXPECT="+expect,
-				"GUARD_LIVE_ORIGIN="+guardServer.URL,
+				"GUARD_LIVE_ORIGIN="+guardServerURL,
 				"GUARD_LIVE_PEER=spiffe://example.org/decision-guard-api",
 				"GUARD_LIVE_ROOTS="+trustPath,
 				"GUARD_LIVE_CLIENT_CERT="+clientCertPath,
@@ -432,7 +449,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		}
 		if os.Getenv("DECISION_LIVE_GUARD_COMPOSED_RUNTIME_ORIGIN") != "" {
 			// The actual Guard driver has no DB handle or test-side effect
-			// grant. Its three independently authenticated callers must
+			// grant. Its four independently authenticated callers must
 			// read the SAME original Runtime/ACP/Decision Run over mTLS.
 			runComposedGuard = func(expect string) {
 				t.Helper()
@@ -440,7 +457,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 				cmd.Env = []string{"PATH="+os.Getenv("PATH"), "HOME="+os.Getenv("HOME"),
 					"GUARD_EXTERNAL_LIVE_COMPOSED=1", "GUARD_COMPOSED_EXPECT="+expect,
 					"GUARD_COMPOSED_TENANT="+tenant, "GUARD_COMPOSED_RUN="+runID,
-					"GUARD_COMPOSED_DECISION_ORIGIN="+guardServer.URL,
+					"GUARD_COMPOSED_DECISION_ORIGIN="+guardServerURL,
 					"GUARD_COMPOSED_DECISION_PEER=spiffe://example.org/decision-guard-api",
 					"GUARD_COMPOSED_DECISION_ROOTS="+trustPath,
 					"GUARD_COMPOSED_DECISION_CERT="+clientCertPath,
@@ -462,20 +479,20 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 					"RUNTIME_ORIGIN", "RUNTIME_PEER", "RUNTIME_ROOTS",
 					"RUNTIME_CERT", "RUNTIME_KEY", "ACP_ORIGIN", "ACP_PEER",
 					"ACP_ROOTS", "ACP_CERT", "ACP_KEY", "SYNC_DIR",
+					"EXECUTION_ORIGIN", "EXECUTION_PEER", "EXECUTION_ROOTS", "EXECUTION_CERT", "EXECUTION_KEY",
+					"SUBJECT", "ACTOR", "WORKLOAD",
 				} {
 					value := os.Getenv("DECISION_LIVE_GUARD_COMPOSED_"+name)
 					if value == "" { t.Fatalf("missing externally authenticated composed source %s",name) }
 					cmd.Env = append(cmd.Env, "GUARD_COMPOSED_"+name+"="+value)
 				}
 				output, err := cmd.CombinedOutput()
-				marker := "real ComposedRunVerifier verified three authorities on same-Run "+runID
-				if expect == "postflight" { marker = "real ComposedRunVerifier denied live postflight breaker drift same-Run "+runID }
-				if expect == "revoked" { marker = "real ComposedRunVerifier denied revoked source same-Run "+runID }
+				marker := "GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase="+expect+" run="+runID
 				if err != nil || !bytes.Contains(output, []byte("--- PASS: TestExternalLiveComposedRunVerifier ")) ||
 					!bytes.Contains(output, []byte(marker)) {
-					t.Fatalf("real independent three-source Guard composition failed %s: %v %s",expect,err,output)
+					t.Fatalf("real independent four-source Guard composition failed %s: %v %s",expect,err,output)
 				}
-				t.Logf("actual triple-authority Guard evidence: %s", output)
+				t.Logf("actual four-authority Guard evidence: %s", output)
 			}
 		}
 	}
@@ -483,7 +500,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		t.Helper()
 		body, err := json.Marshal(request)
 		if err != nil { t.Fatal(err) }
-		r, err := http.NewRequestWithContext(ctx, http.MethodPost, guardServer.URL+api.GuardPlanPath, bytes.NewReader(body))
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, guardServerURL+api.GuardPlanPath, bytes.NewReader(body))
 		if err != nil { t.Fatal(err) }
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Forwarded-Client-Cert", guardCaller)
