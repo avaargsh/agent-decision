@@ -526,6 +526,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 					if expect=="verified" && os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT")=="1" {
 						if metricsProm=="" || checkPostPermitRead==nil {t.Fatal("post-Permit actual metric source missing")}
 						cmd.Env=append(cmd.Env,"GUARD_COMPOSED_METRICS_PROM="+metricsProm)
+						if os.Getenv("DECISION_LIVE_FORMAL_REVIEWER_GRANT")=="1" {cmd.Env=append(cmd.Env,"GUARD_COMPOSED_FORMAL_REVIEWER=1")}
 					}
 					if !filepath.IsAbs(boundConfig) { t.Fatal("absolute restricted bound fixture required") }
 					subject, actor := os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_SUBJECT"), os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_ACTOR")
