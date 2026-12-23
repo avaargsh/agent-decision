@@ -478,7 +478,10 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 			// read the SAME original Runtime/ACP/Decision Run over mTLS.
 			runComposedGuard = func(expect string) {
 				t.Helper()
-				cmd := exec.CommandContext(ctx, executable, "-test.v", "-test.run=^TestExternalLiveComposedRunVerifier$", "-test.timeout=35s")
+				boundConfig := os.Getenv("DECISION_LIVE_GUARD_BOUND_CONFIG")
+				timeout := "35s"
+				if boundConfig != "" && expect != "postflight" { timeout = "60s" }
+				cmd := exec.CommandContext(ctx, executable, "-test.v", "-test.run=^TestExternalLiveComposedRunVerifier$", "-test.timeout="+timeout)
 				cmd.Env = []string{"PATH="+os.Getenv("PATH"), "HOME="+os.Getenv("HOME"),
 					"GUARD_EXTERNAL_LIVE_COMPOSED=1", "GUARD_COMPOSED_EXPECT="+expect,
 					"GUARD_COMPOSED_TENANT="+tenant, "GUARD_COMPOSED_RUN="+runID,
@@ -511,11 +514,22 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 					if value == "" { t.Fatalf("missing externally authenticated composed source %s",name) }
 					cmd.Env = append(cmd.Env, "GUARD_COMPOSED_"+name+"="+value)
 				}
+				if boundConfig != "" && expect != "postflight" {
+					if !filepath.IsAbs(boundConfig) { t.Fatal("absolute restricted bound fixture required") }
+					subject, actor := os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_SUBJECT"), os.Getenv("DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_ACTOR")
+					if subject == "" || actor == "" { t.Fatal("missing independent ACP admission identity") }
+					cmd.Env = append(cmd.Env,"GUARD_COMPOSED_BOUND_CONFIG="+boundConfig,
+						"GUARD_COMPOSED_EXPECTED_ACP_SUBJECT="+subject,"GUARD_COMPOSED_EXPECTED_ACP_ACTOR="+actor)
+				}
 				output, err := cmd.CombinedOutput()
 				marker := "GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase="+expect+" run="+runID
 				if err != nil || !bytes.Contains(output, []byte("--- PASS: TestExternalLiveComposedRunVerifier ")) ||
 					!bytes.Contains(output, []byte(marker)) {
 					t.Fatalf("real independent four-source Guard composition failed %s: %v %s",expect,err,output)
+				}
+				if boundConfig != "" && expect != "postflight" &&
+					!bytes.Contains(output,[]byte("GUARD_LIVE_BOUND_AUTHORITY_CANDIDATE_PASS phase="+expect+" run="+runID)) {
+					t.Fatal("explicit bound admission phase did not produce actual ledger evidence")
 				}
 				t.Logf("actual four-authority Guard evidence: %s", output)
 			}
