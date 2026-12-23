@@ -106,6 +106,21 @@ func (r *Registry) scopeMatches(e decision.EvidenceRef) bool {
 		e.SchemaVersion == r.scope.SchemaVersion
 }
 
+// ReferenceExists is an internal source-owner collision check, including
+// revoked rows. It is not a lookup/disclosure API or a distributed reservation.
+func (r *Registry) ReferenceExists(ctx context.Context, ref string) (bool, error) {
+	if r == nil || r.db == nil || ref == "" || len(ref) > 256 {
+		return false, decision.ErrAuthorityRejected
+	}
+	var present bool
+	err := r.db.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT EXISTS(SELECT 1 FROM %s WHERE source_id=$1 AND ref=$2)`, r.publications), r.scope.SourceID, ref).Scan(&present)
+	if err != nil {
+		return false, decision.ErrAuthorityUnavailable
+	}
+	return present, nil
+}
+
 // Publish is a collector-side operation. The source's pinned public key
 // verifies every byte before an immutable (source, ref) record is inserted.
 // A replay never changes bytes or reactivates revoked evidence.

@@ -53,6 +53,19 @@ func exactPeer(r *http.Request, expected string) bool {
 // endpoint is accepted. POST carries only the expected observation reference
 // for exact verification; it never performs a mutation.
 func NewReadHandler(registry *Registry, expectedPeer string) (http.Handler, error) {
+	return newReadHandler(registry, expectedPeer, nil)
+}
+
+// NewAttestedReadHandler applies a deployment-owned read-only LOGIN check
+// after peer and request validation, before the existing current read.
+func NewAttestedReadHandler(registry *Registry, expectedPeer string, preflight func(context.Context) error) (http.Handler, error) {
+	if preflight == nil {
+		return nil, decision.ErrAuthorityUnavailable
+	}
+	return newReadHandler(registry, expectedPeer, preflight)
+}
+
+func newReadHandler(registry *Registry, expectedPeer string, preflight func(context.Context) error) (http.Handler, error) {
 	u, err := url.Parse(expectedPeer)
 	if registry == nil || registry.db == nil || err != nil || u.Scheme != "spiffe" || u.Host == "" ||
 		u.Port() != "" || u.Path == "" || u.Path == "/" || u.User != nil || u.Opaque != "" || u.RawPath != "" ||
@@ -98,6 +111,10 @@ func NewReadHandler(registry *Registry, expectedPeer string) (http.Handler, erro
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
+		if preflight != nil && preflight(ctx) != nil {
+			deny(http.StatusServiceUnavailable, "EVIDENCE_UNAVAILABLE")
+			return
+		}
 		proof, err := registry.ReadCurrent(ctx, expected, time.Now().UTC())
 		switch {
 		case errors.Is(err, decision.ErrAuthorityRejected):

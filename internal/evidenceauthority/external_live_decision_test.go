@@ -55,6 +55,8 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	defer cancel()
 	tenant,runID,invocation:=required("DECISION_LIVE_TENANT"),required("DECISION_LIVE_RUN"),required("DECISION_LIVE_INVOCATION")
 	agent:=required("DECISION_LIVE_AGENT")
+	metricsSource:=os.Getenv("DECISION_LIVE_SLI_SRE_BIN")!="" || os.Getenv("DECISION_LIVE_SLI_PROM_BIN")!=""
+	if metricsSource { _=required("DECISION_LIVE_SLI_SRE_BIN"); _=required("DECISION_LIVE_SLI_PROM_BIN"); _=required("DECISION_TRUSTED_TURN_BIN") }
 	pem:=read("DECISION_LIVE_ROOTS")
 	roots:=x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(pem){t.Fatal("missing trusted server roots")}
@@ -115,6 +117,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		var random [16]byte
 		if _,err:=rand.Read(random[:]);err!=nil{t.Fatal(err)}
 		password:=hex.EncodeToString(random[:]);name:="live_"+kind+"_"+password[:16]
+		if metricsSource && strings.HasPrefix(kind,"source_") { name=kind+"_"+password[:16] }
 		sqlRun("CREATE ROLE "+name+" LOGIN PASSWORD '"+password+"'")
 		t.Cleanup(func(){
 			if _,err:=admin.Exec("DROP OWNED BY "+name);err!=nil{t.Error("role grant cleanup failed")}
@@ -133,11 +136,15 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	var mu sync.Mutex
 	failures,version:=0,1
 	var log bytes.Buffer
+	var lastLatency float64
 	changed:=[]byte{}
 	mux:=http.NewServeMux()
 	mux.HandleFunc("/checkout",func(w http.ResponseWriter,_ *http.Request){
+		began:=time.Now()
+		if metricsSource { time.Sleep(75*time.Millisecond) }
 		mu.Lock();failures++;fmt.Fprintf(&log,"checkout status=500 version=%d\n",version);mu.Unlock()
 		http.Error(w,"isolated failure",500)
+		mu.Lock();lastLatency=time.Since(began).Seconds();mu.Unlock()
 	})
 	mux.HandleFunc("/change",func(w http.ResponseWriter,r *http.Request){
 		mu.Lock();defer mu.Unlock()
@@ -146,6 +153,11 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	})
 	mux.HandleFunc("/logs",func(w http.ResponseWriter,_ *http.Request){mu.Lock();defer mu.Unlock();_,_=w.Write(log.Bytes())})
 	mux.HandleFunc("/metrics",func(w http.ResponseWriter,_ *http.Request){mu.Lock();defer mu.Unlock();fmt.Fprintf(w,"http_requests_failed_total %d\n",failures)})
+	mux.HandleFunc("/sli-metrics",func(w http.ResponseWriter,_ *http.Request){
+		mu.Lock();defer mu.Unlock()
+		w.Header().Set("Content-Type","text/plain; version=0.0.4")
+		fmt.Fprintf(w,"# TYPE checkout_request_latency_seconds gauge\ncheckout_request_latency_seconds %g\n# TYPE checkout_requests_total counter\ncheckout_requests_total %d\n",lastLatency,failures)
+	})
 	service:=httptest.NewServer(mux);defer service.Close()
 	started:=time.Now().UTC()
 	pulse:=func(method,path string,want int)[]byte{
@@ -159,6 +171,7 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 	pulse("POST","/change",200)
 	for i:=0;i<3;i++{pulse("GET","/checkout",500)}
 	content:=map[string][]byte{"metrics":pulse("GET","/metrics",200),"logs":pulse("GET","/logs",200),"change":pulse("GET","/change",200)}
+	observedThrough:=time.Now().UTC()
 	if string(content["metrics"])!="http_requests_failed_total 3\n" ||
 		strings.Count(string(content["logs"]),"checkout status=500 version=2")!=3 || string(content["change"])!="version 1 -> 2\n"{
 		t.Fatal("actual source controls did not observe the requested service behavior")
@@ -180,12 +193,24 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 		pub,key,err:=ed25519.GenerateKey(rand.Reader);if err!=nil{t.Fatal(err)}
 		scope:=decision.EvidenceSourceScope{TenantID:tenant,AgentID:agent,RunID:runID,Service:"payments",ResourceRef:"service:payments",
 			SourceID:"live-"+kind,Source:"isolated-"+kind,SourceVersion:"1.0.0",EvidenceType:kind,SchemaVersion:"1.0.0",MaxAge:time.Hour,MaxLifetime:time.Hour}
-		collected:=time.Now().UTC()
+		if kind=="metrics" && metricsSource {
+			scope.Source="sre-agent-prometheus-sli"
+			scope.MaxAge=5*time.Minute
+			scope.MaxLifetime=3*time.Minute
+			id:="spiffe://evidence.example/"+kind
+			ref, origin:=runActualSLISource(t,ctx,service.URL,scope,localDSNs[pubDB],localDSNs[readerDB],pubDB,readerDB,schema,pub,key,issue(id,true),read("DECISION_LIVE_CLIENT_CA"),roots,clientCert)
+			cfg.Evidence=append(cfg.Evidence,decision.EvidenceAuthorityPin{Endpoint:decision.AuthorityEndpoint{Origin:origin,SPIFFEID:id},Scope:scope,PublicKey:pub})
+			refs=append(refs,ref)
+			revoker,err:=New(revDB,schema,scope,pub);if err!=nil{t.Fatal(err)}
+			revoke=func(){if err:=revoker.Revoke(ctx,ref,"SOURCE_REVOKED");err!=nil{t.Fatal(err)}}
+			continue
+		}
+		collected:=observedThrough
 		ref,proof,err:=decision.PublishEvidence(scope,decision.EvidenceObservation{Ref:"actual-"+kind,ObservedFrom:started,ObservedTo:collected,
-			ObservedAt:collected,CollectedAt:collected,ExpiresAt:collected.Add(10*time.Minute)},content[kind],key,collected)
+			ObservedAt:collected,CollectedAt:collected,ExpiresAt:collected.Add(10*time.Minute)},content[kind],key,time.Now().UTC())
 		if err!=nil{t.Fatal(err)}
 		publisher,err:=New(pubDB,schema,scope,pub);if err!=nil{t.Fatal(err)}
-		if err:=publisher.Publish(ctx,ref,proof,collected);err!=nil{t.Fatal(err)}
+		if err:=publisher.Publish(ctx,ref,proof,time.Now().UTC());err!=nil{t.Fatal(err)}
 		reader,err:=New(readerDB,schema,scope,pub);if err!=nil{t.Fatal(err)}
 		h,err:=NewReadHandler(reader,"spiffe://example.org/decision");if err!=nil{t.Fatal(err)}
 		id:="spiffe://evidence.example/"+kind
