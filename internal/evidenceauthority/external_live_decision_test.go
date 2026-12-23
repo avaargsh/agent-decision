@@ -520,6 +520,10 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 					if subject == "" || actor == "" { t.Fatal("missing independent ACP admission identity") }
 					cmd.Env = append(cmd.Env,"GUARD_COMPOSED_BOUND_CONFIG="+boundConfig,
 						"GUARD_COMPOSED_EXPECTED_ACP_SUBJECT="+subject,"GUARD_COMPOSED_EXPECTED_ACP_ACTOR="+actor)
+                    if os.Getenv("DECISION_LIVE_GUARD_RUNTIME_BRIDGE")=="1" {
+                        if !filepath.IsAbs(continuationDir) {t.Fatal("Runtime bridge directory missing")}
+                        cmd.Env=append(cmd.Env,"GUARD_COMPOSED_RUNTIME_BRIDGE_DIR="+continuationDir,"GUARD_COMPOSED_TURN_ID="+verified.Authority.TurnID)
+                    }
 				}
 				output, err := cmd.CombinedOutput()
 				marker := "GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase="+expect+" run="+runID
@@ -531,7 +535,11 @@ func TestExternalLiveDecisionCore(t *testing.T) {
 					!bytes.Contains(output,[]byte("GUARD_LIVE_BOUND_AUTHORITY_CANDIDATE_PASS phase="+expect+" run="+runID)) {
 					t.Fatal("explicit bound admission phase did not produce actual ledger evidence")
 				}
-				t.Logf("actual four-authority Guard evidence: %s", output)
+				if boundConfig!="" && expect=="verified" && os.Getenv("DECISION_LIVE_GUARD_RUNTIME_BRIDGE")=="1" &&
+                        !bytes.Contains(output,[]byte("GUARD_RUNTIME_SUBMISSION_LINK_PASS run="+runID)) {
+                    t.Fatal("missing actual Runtime submission recovery evidence")
+                }
+                t.Logf("actual four-authority Guard evidence: %s", output)
 			}
 		}
 	}
