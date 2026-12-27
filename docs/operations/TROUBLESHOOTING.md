@@ -42,10 +42,11 @@ failure text below is text that was printed.
 
 ## Go toolchain
 
-`go.mod` says `go 1.22`. That is the minimum language version. CI selects the
-toolchain with `go-version-file: go.mod` in the setup-go step. It does not pin
-a patch release. The clone used for this guide already had Go 1.22.2, and
-`GOTOOLCHAIN=local go test -count=1 ./internal/evaluationdataset` passed.
+The current `go.mod` requires Go 1.27.5. CI selects that patch release with
+`go-version-file: go.mod` in the setup-go step. Do not use the older Go 1.22
+toolchain for current builds. The examples below are historical observations
+from the prior clone and preserve its original output; they are not current
+version requirements.
 
 - **Quoted source:** `go-version-file: go.mod` in `.github/workflows/ci.yml`
 - **Paths:** `go.mod`, `.github/workflows/ci.yml`, `internal/evaluationdataset`
@@ -75,7 +76,7 @@ go version
 for this guide that path was `/usr/bin/go`, and `go version` printed
 `go version go1.22.2 linux/amd64`.
 
-**Fix:** install a Go 1.22 or newer release and put its `bin` directory on
+**Fix:** install Go 1.27.5 or newer and put its `bin` directory on
 `PATH`. Open a new shell and run `go version` again. The next two sections
 cover a Go that starts but is older than `go.mod`.
 
@@ -83,7 +84,7 @@ cover a Go that starts but is older than `go.mod`.
 
 ### Local Go is older than go.mod
 
-**Symptom:** Go 1.21.13, with toolchain downloads disabled, stopped before
+**Symptom:** In the historical checkout, Go 1.21.13, with toolchain downloads disabled, stopped before
 tests ran:
 
 ```text
@@ -93,7 +94,7 @@ go: go.mod requires go >= 1.22 (running go 1.21.13; GOTOOLCHAIN=local)
 `go test -count=1 ./internal/evaluationdataset` exited 1. The same test with
 the system Go 1.22.2 and `GOTOOLCHAIN=local` exited 0.
 
-**Likely cause:** the `go` binary is older than the `go 1.22` line, and
+**Likely cause:** the `go` binary is older than the version in the current `go.mod`, and
 `GOTOOLCHAIN=local` tells that binary not to download a newer toolchain.
 
 **How to confirm:**
@@ -104,19 +105,19 @@ go env GOVERSION
 go env GOTOOLCHAIN
 ```
 
-Compare `go env GOVERSION` with the `go` line in `go.mod`. For this checkout,
-`go1.22.2` satisfies `go 1.22`. A `go1.21` version does not, unless Go is
-allowed to download a newer toolchain (next section).
+Compare `go env GOVERSION` with the `go` line in `go.mod`. For current builds,
+Go 1.27.5 or newer is required. An older version may download the required
+toolchain if automatic downloads are allowed (next section).
 
-**Fix:** install Go 1.22 or newer, or unset a `GOTOOLCHAIN=local` override so
-the older Go can download a 1.22 toolchain. Do not lower the `go` line in
+**Fix:** install Go 1.27.5 or newer, or unset a `GOTOOLCHAIN=local` override so
+the older Go can download the required toolchain. Do not lower the `go` line in
 `go.mod` to match an older install. CI reads that line.
 
 - **Paths:** `go.mod`, `.github/workflows/ci.yml`
 
 ### Go 1.21 downloads go1.22.0 and continues
 
-**Symptom:** Go 1.21.13 with `GOTOOLCHAIN=auto` did not print the error in
+**Symptom:** In the historical checkout, Go 1.21.13 with `GOTOOLCHAIN=auto` did not print the error in
 the previous section. It printed:
 
 ```text
@@ -128,17 +129,17 @@ download, `go version` run by the same Go 1.21.13 binary with
 `GOTOOLCHAIN=auto` printed `go version go1.22.0 linux/amd64`.
 
 **Likely cause:** Go 1.21 and newer default to `GOTOOLCHAIN=auto`. When
-`go.mod` asks for `go 1.22`, that mode downloads Go 1.22.0 instead of
-stopping. A later patch such as 1.22.2 also works; this repository does not
-require a specific patch.
+the historical `go.mod` asked for `go 1.22`, that mode downloaded Go 1.22.0
+instead of stopping. For the current checkout, the required patch version is
+Go 1.27.5.
 
 **How to confirm:** run `go env GOTOOLCHAIN`. `auto` means a download is
 allowed. `local` means the previous section applies.
 
 **Fix:** let the download finish when you trust the network, or install Go
-1.22 or newer yourself and keep using that binary. A failed download is a
+1.27.5 or newer yourself and keep using that binary. A failed download is a
 toolchain problem, not a Decision test failure. Re-run `go version` and
-confirm it reports `go1.22` or newer before treating a test failure as a
+confirm it reports `go1.27.5` or newer before treating a test failure as a
 product bug.
 
 - **Paths:** `go.mod`, `internal/evaluationdataset`
